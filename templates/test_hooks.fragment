@@ -1,0 +1,51 @@
+# Test hooks: rendered into /init only for a test medium (recinit's
+# `test_hooks`). A release medium's /init has none of this. This runs before
+# /dev moves into the new root.
+#
+# 1. The test tree (the serial test profile, sshd enabled, the test issue and
+#    live-help text) goes into the live root. Only the tree's contents are
+#    copied, never its directories' attributes: a directory the live root
+#    already has keeps its mode and owner (the live root itself stays 0755),
+#    a missing one is made 0755, and files and links keep their own modes.
+( umask 022 && cd "{{TEST_HOOKS_DIR}}" \
+    && busybox find . -type d | while IFS= read -r dir; do
+        busybox mkdir -p "{{NEWROOT}}/$dir" || exit 1
+    done \
+    && busybox find . ! -type d | while IFS= read -r item; do
+        busybox cp -a "$item" "{{NEWROOT}}/$item" || exit 1
+    done ) || emergency_shell "Copying the test tree {{TEST_HOOKS_DIR}} into the live root failed"
+msg "Test medium: copied the test tree into the live root"
+
+# 2. The boot injection payload: /{{BOOT_INJECTION_FILE}} on a read-only medium
+#    labelled {{BOOT_INJECTION_ISO_LABEL}}. A medium that is there but cannot be
+#    read stops the boot; no medium boots without one.
+BOOT_INJECTION_PAYLOAD="{{NEWROOT}}{{BOOT_INJECTION_ENV}}"
+INJECT_DEV="$(busybox findfs "LABEL={{BOOT_INJECTION_ISO_LABEL}}" 2>/dev/null)"
+if [ -n "$INJECT_DEV" ]; then
+    busybox mkdir -p "{{NEWROOT}}{{BOOT_INJECTION_DIR}}" || emergency_shell "Creating {{BOOT_INJECTION_DIR}} failed"
+    busybox mount -o ro "$INJECT_DEV" {{BOOT_INJECTION_MEDIA_MOUNT}} || emergency_shell "Mounting the boot injection medium $INJECT_DEV failed"
+    [ -r "{{BOOT_INJECTION_MEDIA_MOUNT}}/{{BOOT_INJECTION_FILE}}" ] || emergency_shell "The boot injection medium $INJECT_DEV has no {{BOOT_INJECTION_FILE}}"
+    busybox cat "{{BOOT_INJECTION_MEDIA_MOUNT}}/{{BOOT_INJECTION_FILE}}" > "$BOOT_INJECTION_PAYLOAD" || emergency_shell "Importing the boot injection payload from $INJECT_DEV failed"
+    busybox chmod 0600 "$BOOT_INJECTION_PAYLOAD" || emergency_shell "Restricting $BOOT_INJECTION_PAYLOAD failed"
+    busybox echo "medium:$INJECT_DEV" > "{{NEWROOT}}{{BOOT_INJECTION_DIR}}/source" || emergency_shell "Recording the boot injection source failed"
+    busybox umount {{BOOT_INJECTION_MEDIA_MOUNT}} || emergency_shell "Unmounting the boot injection medium failed"
+    msg "Imported the boot injection payload from $INJECT_DEV"
+fi
+
+# 3. SSH key handoff: the payload's {{SSH_KEY_VAR}} (or {{SSH_KEYS_VAR}},
+#    ';'-separated) becomes root's authorized_keys.
+if [ -r "$BOOT_INJECTION_PAYLOAD" ]; then
+    SSH_KEYS="$(busybox sed -n \
+        -e 's/^{{SSH_KEY_VAR}}=//p' \
+        -e 's/^{{SSH_KEYS_VAR}}=//p' \
+        "$BOOT_INJECTION_PAYLOAD")"
+    if [ -n "$SSH_KEYS" ]; then
+        SSH_DIR="{{NEWROOT}}{{ROOT_SSH_DIR}}"
+        busybox mkdir -p "$SSH_DIR" && busybox chmod 700 "$SSH_DIR" \
+            && busybox echo "$SSH_KEYS" | busybox tr ';' '\n' > "$SSH_DIR/authorized_keys" \
+            && busybox chmod 600 "$SSH_DIR/authorized_keys" \
+            || emergency_shell "Installing the injected SSH keys in {{ROOT_SSH_DIR}} failed"
+        msg "Injected SSH authorized key(s) from the boot payload"
+    fi
+fi
+

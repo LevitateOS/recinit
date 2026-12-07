@@ -50,6 +50,12 @@ enum Commands {
         /// Gzip compression level (1-9)
         #[arg(long, default_value_t = DEFAULT_GZIP_LEVEL)]
         gzip_level: u32,
+
+        /// Build a test initramfs: its init copies this tree into the live
+        /// root and imports the BOOT_INJECT payload. Leave it out for
+        /// release media.
+        #[arg(long)]
+        test_hooks: Option<PathBuf>,
     },
 
     /// Build the busybox initramfs that boots an installed system (either distro)
@@ -88,6 +94,7 @@ fn main() -> Result<()> {
             iso_label,
             boot_banner,
             gzip_level,
+            test_hooks,
         } => build_tiny_initramfs(
             &TinyConfig {
                 modules_dir,
@@ -96,6 +103,7 @@ fn main() -> Result<()> {
                 iso_label,
                 boot_banner,
                 gzip_level,
+                test_hooks,
             },
             verbose,
         ),

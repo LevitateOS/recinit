@@ -15,8 +15,9 @@
 # 4. Mount the rootfs and the optional live-overlay payload (EROFS files on
 #    the medium).
 # 5. Mount the overlay: tmpfs upper over live-overlay over rootfs.
-# 6. Import the optional boot injection payload (fw_cfg or a medium with the
-#    injection label).
+# 6. A test initramfs only (recinit's `test_hooks`): copy the test tree into
+#    the live root and import the boot injection payload. A release
+#    initramfs has no step 6.
 # 7. Move /dev, /proc, /sys and the boot medium into the new root and
 #    switch_root to {{SWITCH_ROOT_INIT}}.
 
@@ -63,12 +64,10 @@ done
 CMDLINE=$(busybox cat /proc/cmdline)
 ROOT_LABEL="{{ISO_LABEL}}"
 EMERGENCY=""
-BOOT_INJECTION_REQUIRED=""
 for param in $CMDLINE; do
     case "$param" in
         root=LABEL=*) ROOT_LABEL="${param#root=LABEL=}" ;;
         {{CMDLINE_EMERGENCY}}) EMERGENCY=1 ;;
-        {{CMDLINE_BOOT_INJECTION_REQUIRED}}) BOOT_INJECTION_REQUIRED=1 ;;
     esac
 done
 
@@ -146,50 +145,7 @@ if [ -n "$OVERLAY_SRC" ]; then
     busybox ln -s "$(live_path "$OVERLAY_SRC")" "{{NEWROOT}}{{OVERLAY_HANDLE}}" || emergency_shell "Creating {{OVERLAY_HANDLE}} failed"
 fi
 
-# Import the optional host-provided boot injection payload: the QEMU fw_cfg
-# entry {{BOOT_INJECTION_FW_CFG}}, else a read-only medium labelled
-# {{BOOT_INJECTION_ISO_LABEL}} holding /{{BOOT_INJECTION_FILE}}. This runs before
-# /dev moves into the new root.
-busybox mkdir -p "{{NEWROOT}}{{BOOT_INJECTION_DIR}}" || emergency_shell "Creating {{BOOT_INJECTION_DIR}} failed"
-BOOT_INJECTION_PAYLOAD="{{NEWROOT}}{{BOOT_INJECTION_ENV}}"
-BOOT_INJECTION_RAW="/sys/firmware/qemu_fw_cfg/by_name/{{BOOT_INJECTION_FW_CFG}}/raw"
-import_payload() {
-    busybox cat "$1" > "$BOOT_INJECTION_PAYLOAD" || emergency_shell "Importing the boot injection payload from $2 failed"
-    busybox chmod 0600 "$BOOT_INJECTION_PAYLOAD" || emergency_shell "Restricting $BOOT_INJECTION_PAYLOAD failed"
-    busybox echo "$2" > "{{NEWROOT}}{{BOOT_INJECTION_DIR}}/source" || emergency_shell "Recording the boot injection source failed"
-    msg "Imported the boot injection payload from $2"
-}
-if [ -r "$BOOT_INJECTION_RAW" ]; then
-    import_payload "$BOOT_INJECTION_RAW" fw_cfg
-else
-    INJECT_DEV="$(busybox findfs "LABEL={{BOOT_INJECTION_ISO_LABEL}}" 2>/dev/null)"
-    if [ -n "$INJECT_DEV" ]; then
-        busybox mount -o ro "$INJECT_DEV" {{BOOT_INJECTION_MEDIA_MOUNT}} || emergency_shell "Mounting the boot injection medium $INJECT_DEV failed"
-        [ -r "{{BOOT_INJECTION_MEDIA_MOUNT}}/{{BOOT_INJECTION_FILE}}" ] || emergency_shell "The boot injection medium $INJECT_DEV has no {{BOOT_INJECTION_FILE}}"
-        import_payload "{{BOOT_INJECTION_MEDIA_MOUNT}}/{{BOOT_INJECTION_FILE}}" "medium:$INJECT_DEV"
-        busybox umount {{BOOT_INJECTION_MEDIA_MOUNT}} || emergency_shell "Unmounting the boot injection medium failed"
-    fi
-fi
-
-if [ -r "$BOOT_INJECTION_PAYLOAD" ]; then
-    # SSH key handoff: the host injects {{SSH_KEY_VAR}} (or {{SSH_KEYS_VAR}},
-    # ';'-separated), which becomes root's authorized_keys.
-    SSH_KEYS="$(busybox sed -n \
-        -e 's/^{{SSH_KEY_VAR}}=//p' \
-        -e 's/^{{SSH_KEYS_VAR}}=//p' \
-        "$BOOT_INJECTION_PAYLOAD")"
-    if [ -n "$SSH_KEYS" ]; then
-        SSH_DIR="{{NEWROOT}}{{ROOT_SSH_DIR}}"
-        busybox mkdir -p "$SSH_DIR" && busybox chmod 700 "$SSH_DIR" \
-            && busybox echo "$SSH_KEYS" | busybox tr ';' '\n' > "$SSH_DIR/authorized_keys" \
-            && busybox chmod 600 "$SSH_DIR/authorized_keys" \
-            || emergency_shell "Installing the injected SSH keys in {{ROOT_SSH_DIR}} failed"
-        msg "Injected SSH authorized key(s) from the boot payload"
-    fi
-elif [ -n "$BOOT_INJECTION_REQUIRED" ]; then
-    emergency_shell "Required boot injection payload missing ({{CMDLINE_BOOT_INJECTION_REQUIRED}})"
-fi
-
+{{TEST_HOOKS}}
 busybox mkdir -p "{{NEWROOT}}/dev" "{{NEWROOT}}/proc" "{{NEWROOT}}/sys" "{{NEWROOT}}{{LIVE_MEDIA_DIR}}" \
     || emergency_shell "Creating the live root's mount points failed"
 busybox mount --move /dev "{{NEWROOT}}/dev" || emergency_shell "Moving /dev into the live root failed"

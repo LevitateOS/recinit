@@ -41,6 +41,21 @@ recinit build-tiny \
 The init script is `templates/init_tiny.template`, built in; the payload paths
 it looks for on the medium are `recinit::live`'s.
 
+That is a release initramfs: its `/init` has no test code. `--test-hooks DIR`
+(`TinyConfig::test_hooks`) builds a test initramfs instead: the tree `DIR` is
+packed at `/test-hooks`, and `templates/test_hooks.fragment` is rendered into
+`/init`, which then copies the tree's contents into the live root (never the
+directories' attributes: existing directories keep their modes, new ones are
+0755, files and links keep theirs), imports
+`boot-injection.env` from a medium labelled `BOOT_INJECT` (a medium that is
+there but unreadable stops the boot; no medium boots without one) and writes
+its `SSH_AUTHORIZED_KEY(S)` to `/root/.ssh/authorized_keys`. A test initramfs
+also needs busybox's `cp` and `find`. recinit checks every `/init` it renders: `sh -n`
+parses it, a release one has no `BOOT_INJECT` and no `/test-hooks`, a test one
+has both. `recinit::live::test_hook_findings` lists the test hooks in a built
+archive, and `test_hook_findings_in` in one read from memory, such as the
+`.initrd` section of a UKI (the release media gate uses both).
+
 ### Build Install Initramfs
 
 One busybox `/init` (`templates/init_installed.template`) boots both installed
@@ -147,8 +162,8 @@ Storage drivers (NVMe, SATA, USB, virtio) and ext4/vfat. No LUKS/LVM, xfs or btr
 ## Init Script Templates
 
 Both inits are templates in `templates/`, filled in by the builder. The values
-for the live init (the ISO label, the payload paths on the medium, the boot
-injection names) and the words of the kernel command line come from the live
+for the live init (the ISO label, the payload paths on the medium, and for a
+test initramfs the boot injection names) and the words of the kernel command line come from the live
 protocol in `src/live.rs`; the installed init's values come from
 `src/installed.rs`.
 
@@ -169,6 +184,7 @@ recinit/
 │   └── installed.rs # The installed init's values (boot protocol, A/B check)
 └── templates/
     ├── init_tiny.template       # Live init
+    ├── test_hooks.fragment      # Test hooks, in a test medium's live init only
     └── init_installed.template  # Installed-system init
 ```
 

@@ -55,7 +55,11 @@ fail() {
         busybox sync
         exec busybox reboot -f
     fi
-    msg "Dropping to an emergency shell. Leaving it stops the machine; reboot to retry."
+    if [ -n "$IMMUTABLE" ]; then
+        msg "If this root was just updated or picked once, switch the computer off and on: the boot default starts."
+        msg "To start the other root, restart and pick it in the boot menu. To repair this root, start the other root and run 'recab copy'."
+    fi
+    msg "Dropping to an emergency shell. Leaving it stops the machine."
     exec busybox sh
 }
 

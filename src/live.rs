@@ -128,8 +128,6 @@ pub const OVERLAY_DIR: &str = "/overlay";
 pub const NEWROOT: &str = "/newroot";
 /// Where the init mounts a candidate payload to read its role file.
 pub const PROBE_MOUNT: &str = "/probe";
-/// Where the init mounts a candidate boot-injection medium.
-pub const BOOT_INJECTION_MEDIA_MOUNT: &str = "/boot-injection-media";
 /// The program the init hands over to.
 pub const SWITCH_ROOT_INIT: &str = "/sbin/init";
 /// Seconds the init waits for the boot medium to appear.
@@ -150,7 +148,6 @@ pub const INIT_DIRS: &[&str] = &[
     "overlay",
     "newroot",
     "probe",
-    "boot-injection-media",
 ];
 
 // ---------------------------------------------------------------------------
@@ -159,8 +156,6 @@ pub const INIT_DIRS: &[&str] = &[
 
 /// Open a shell on the live init's console before the rootfs is mounted.
 pub const CMDLINE_EMERGENCY: &str = "emergency";
-/// Stop the live boot when no boot-injection payload arrives.
-pub const CMDLINE_BOOT_INJECTION_REQUIRED: &str = "boot_injection=required";
 /// An installed initramfs reboots instead of opening an emergency shell (the
 /// name dracut uses), when the command line has it.
 pub const FAIL_REBOOT_OPTION: &str = fail_reboot_option!();
@@ -179,35 +174,44 @@ pub const SHELL_READY_MARKER: &str = "___SHELL_READY___";
 pub const ROOTFS_MISSING_MESSAGE: &str = "Rootfs payload not found";
 
 // ---------------------------------------------------------------------------
-// Boot injection: the test channel into a live boot
+// Boot injection: the test channel into a test live boot
 // ---------------------------------------------------------------------------
+//
+// Only a test initramfs has it (`TinyConfig::test_hooks`): its `/init` copies
+// the test tree into the live root and imports this payload. A release
+// initramfs has no injection code and none of these names.
 
-/// QEMU fw_cfg entry carrying a boot-injection payload.
-pub const BOOT_INJECTION_FW_CFG: &str = "opt/rec/boot-injection";
-/// Payload file name on a secondary medium.
+/// Where a test initramfs holds its test tree, which its init copies into
+/// the live root.
+pub const TEST_HOOKS_DIR: &str = "/test-hooks";
+/// Where a test init mounts a candidate boot-injection medium.
+pub const BOOT_INJECTION_MEDIA_MOUNT: &str = "/boot-injection-media";
+/// The directories a test initramfs holds besides [`INIT_DIRS`], relative to
+/// its root.
+pub const TEST_HOOKS_INIT_DIRS: &[&str] = &["boot-injection-media"];
+/// Payload file name on the injection medium.
 pub const BOOT_INJECTION_FILE: &str = "boot-injection.env";
-/// Volume label of that secondary medium; the live init finds it by this label.
+/// Volume label of that medium; the test init finds it by this label.
 pub const BOOT_INJECTION_ISO_LABEL: &str = "BOOT_INJECT";
-/// Payload keys the live init reads: one SSH public key, or several separated
+/// Payload keys the test init reads: one SSH public key, or several separated
 /// by `;`, which become root's authorized keys in the live system.
 pub const BOOT_INJECTION_SSH_KEY: &str = "SSH_AUTHORIZED_KEY";
 pub const BOOT_INJECTION_SSH_KEYS: &str = "SSH_AUTHORIZED_KEYS";
 /// Where the injected keys go.
 pub const ROOT_SSH_DIR: &str = "/root/.ssh";
-/// Where the live init leaves the imported payload (KEY=VALUE lines) and, in
-/// `source`, where it came from.
+/// Where the test init leaves the imported payload (KEY=VALUE lines) and, in
+/// `source`, where it came from. Nothing creates it on release media.
 pub const BOOT_INJECTION_DIR: &str = boot_injection_dir!();
 pub const BOOT_INJECTION_ENV: &str = concat!(boot_injection_dir!(), "/payload.env");
 
-/// Placeholder values for the live init template (besides the build's own:
-/// the ISO label, the banner and the boot modules).
+/// Placeholder values for the live init template and the test-hooks fragment
+/// (besides the build's own: the ISO label, the banner and the boot modules).
 pub fn init_template_vars() -> Vec<(&'static str, String)> {
     vec![
         ("LIVE_MEDIA_DIR", LIVE_MEDIA_DIR.to_string()),
         ("ROOTFS_HANDLE", ROOTFS_HANDLE.to_string()),
         ("OVERLAY_HANDLE", OVERLAY_HANDLE.to_string()),
         ("BOOT_MARKER", BOOT_MARKER.to_string()),
-        ("BOOT_INJECTION_FW_CFG", BOOT_INJECTION_FW_CFG.to_string()),
         ("BOOT_INJECTION_FILE", BOOT_INJECTION_FILE.to_string()),
         ("BOOT_INJECTION_ISO_LABEL", BOOT_INJECTION_ISO_LABEL.to_string()),
         ("SSH_KEY_VAR", BOOT_INJECTION_SSH_KEY.to_string()),
@@ -226,10 +230,82 @@ pub fn init_template_vars() -> Vec<(&'static str, String)> {
         ("NEWROOT", NEWROOT.to_string()),
         ("PROBE_MOUNT", PROBE_MOUNT.to_string()),
         ("BOOT_INJECTION_MEDIA_MOUNT", BOOT_INJECTION_MEDIA_MOUNT.to_string()),
+        ("TEST_HOOKS_DIR", TEST_HOOKS_DIR.to_string()),
         ("SWITCH_ROOT_INIT", SWITCH_ROOT_INIT.to_string()),
         ("MEDIA_DEADLINE_SECS", MEDIA_DEADLINE_SECS.to_string()),
         ("CMDLINE_EMERGENCY", CMDLINE_EMERGENCY.to_string()),
         ("FAIL_REBOOT_OPTION", FAIL_REBOOT_OPTION.to_string()),
-        ("CMDLINE_BOOT_INJECTION_REQUIRED", CMDLINE_BOOT_INJECTION_REQUIRED.to_string()),
     ]
+}
+
+/// What in the live initramfs at `path` (a gzip-compressed newc archive) is a
+/// test hook: the test tree at [`TEST_HOOKS_DIR`], or any file that names the
+/// injection medium's label (the reader in `/init`). Empty for a release
+/// initramfs. Each finding names the archive member.
+#[cfg(feature = "inspect")]
+pub fn test_hook_findings(path: &std::path::Path) -> std::io::Result<Vec<String>> {
+    let file = std::io::BufReader::new(std::fs::File::open(path)?);
+    test_hook_findings_in(&path.display().to_string(), file)
+}
+
+/// [`test_hook_findings`] for an archive read from `source` (a gzip-compressed
+/// newc archive, such as the `.initrd` section of a live UKI); `what` names it
+/// in errors.
+#[cfg(feature = "inspect")]
+pub fn test_hook_findings_in(what: &str, source: impl std::io::BufRead) -> std::io::Result<Vec<String>> {
+    use std::io::{self, Read};
+    let invalid = |why: &str| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{what} is not a gzip-compressed newc archive: {why}"),
+        )
+    };
+    let mut archive = flate2::bufread::GzDecoder::new(source);
+    let tree = TEST_HOOKS_DIR.trim_start_matches('/');
+    let label = BOOT_INJECTION_ISO_LABEL.as_bytes();
+    let mut findings = Vec::new();
+    let mut tree_found = false;
+    loop {
+        let mut header = [0u8; 110];
+        archive.read_exact(&mut header)?;
+        if &header[..6] != b"070701" {
+            return Err(invalid("bad header magic"));
+        }
+        let hex = |a: usize, b: usize| -> io::Result<u64> {
+            std::str::from_utf8(&header[a..b])
+                .ok()
+                .and_then(|text| u64::from_str_radix(text, 16).ok())
+                .ok_or_else(|| invalid("bad header field"))
+        };
+        let size = hex(54, 62)?;
+        let name_size = hex(94, 102)?;
+        if !(1..=4096).contains(&name_size) {
+            return Err(invalid("bad name size"));
+        }
+        let mut name = vec![0u8; name_size as usize];
+        archive.read_exact(&mut name)?;
+        name.pop();
+        let mut padding = [0u8; 3];
+        archive.read_exact(&mut padding[..((4 - (110 + name_size) % 4) % 4) as usize])?;
+        if name == b"TRAILER!!!" {
+            return Ok(findings);
+        }
+        let name = String::from_utf8_lossy(&name).trim_start_matches("./").to_string();
+        let mut data = Vec::new();
+        (&mut archive).take(size).read_to_end(&mut data)?;
+        if data.len() as u64 != size {
+            return Err(invalid("truncated member"));
+        }
+        archive.read_exact(&mut padding[..((4 - size % 4) % 4) as usize])?;
+        if name == tree || name.starts_with(&format!("{tree}/")) {
+            if !tree_found {
+                findings.push(format!("/{tree}: the test tree (test hooks copied into the live root)"));
+                tree_found = true;
+            }
+        } else if data.windows(label.len()).any(|window| window == label) {
+            findings.push(format!(
+                "/{name}: names the {BOOT_INJECTION_ISO_LABEL} injection medium (the boot injection reader)"
+            ));
+        }
+    }
 }
