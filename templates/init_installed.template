@@ -12,6 +12,29 @@
 # by the slot marker, is unlocked: its device is made writable and it is
 # mounted read-write at /run/recab/other. The other root never stops the boot.
 #
+# /etc on an A/B root is the computer's settings, shared by both roots: an
+# overlay whose upper is /{{SETTINGS_DIR}}/{{SETTINGS_UPPER}} on /var. Before the
+# other root is handled the init:
+#   1. binds the bare booted root, read-only, at {{BOOTED_BIND}} (not
+#      recursive, so nothing mounted in the root shows there; recab reads the
+#      root there);
+#   2. creates the upper and work folders when missing;
+#   3. applies /{{SETTINGS_DIR}}/{{SETTINGS_REQUESTS}} and removes it: first a
+#      `restore {{SETTINGS_SAVED_PREFIX}}<serial>` (the current upper goes to the
+#      set-aside folder), then each `reset <path>` (the path goes there);
+#   4. sets aside the paths that always come from the root and removes the
+#      ones generated from it (on LevitateOS also the trust store's hash links
+#      in pki/tls/certs). "Set aside" moves a path to
+#      /{{SETTINGS_DIR}}/{{SETTINGS_SET_ASIDE_DIR}}/<boot id>/ and lists it in
+#      {{SETTINGS_MOVED_LIST}} there, before the move; when that name is taken
+#      there, it uses <name>.1, <name>.2, ... and lists that name;
+#   5. mounts the overlay on /etc and writes "{{SETTINGS_SHARED}}" to {{SETTINGS_FILE}}.
+# With {{SETTINGS_TEMPORARY_OPTION}} it skips 2 to 4: the upper is on the /run
+# tmpfs and holds the stored account files that pass a check; the word is
+# "{{SETTINGS_TEMPORARY}}". A problem with the settings never stops the boot:
+# /etc stays the root's own, read-only, and the word is "{{SETTINGS_LOCKED}}"
+# with the reason on line 2.
+#
 # On any failure it reboots when the command line has {{FAIL_REBOOT_OPTION}},
 # and opens an emergency shell otherwise.
 
@@ -48,6 +71,7 @@ ROOT_FSTYPE=""
 ROOT_FLAGS=""
 FAIL_REBOOT=""
 IMMUTABLE=""
+SETTINGS_TEMPORARY=""
 for param in $(busybox cat /proc/cmdline); do
     case "$param" in
         root=*) ROOT="${param#root=}" ;;
@@ -55,6 +79,7 @@ for param in $(busybox cat /proc/cmdline); do
         rootflags=*) ROOT_FLAGS="${param#rootflags=}" ;;
         {{FAIL_REBOOT_OPTION}}) FAIL_REBOOT=1 ;;
         {{IMMUTABLE_OPTION}}) IMMUTABLE=1 ;;
+        {{SETTINGS_TEMPORARY_OPTION}}) SETTINGS_TEMPORARY=1 ;;
     esac
 done
 [ -n "$ROOT" ] || fail "no root= on the kernel command line"
@@ -184,6 +209,364 @@ if [ -n "$IMMUTABLE" ]; then
     busybox mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs {{NEWROOT}}/run || fail "Mounting /run failed"
     busybox mount -t tmpfs -o mode=1777,nosuid,nodev tmpfs {{NEWROOT}}/tmp || fail "Mounting /tmp failed"
     msg "Root $SLOT is locked (read-only); user data uses the writable /var."
+
+    # Settings in /etc (see the top of this file). Each step sets
+    # SETTINGS_REASON and returns 1 on a failure; the boot then goes on with
+    # /etc locked.
+    SETTINGS={{NEWROOT}}/{{SETTINGS_DIR}}
+    SETTINGS_WORD=""
+    SETTINGS_REASON=""
+    SETTINGS_NOTE=""
+    BOOT_ID=""
+    UPPER=""
+    WORK=""
+    ASIDE=""
+    # LevitateOS only: the folder of the trust store's hash links (empty on
+    # AcornOS).
+    HASH_LINKS="{{SETTINGS_HASH_LINKS}}"
+
+    # Write {{SETTINGS_FILE}}: the word, and the reason or note as line 2.
+    settings_state() {
+        if [ -n "$2" ]; then
+            busybox printf '%s\n%s\n' "$1" "$2" > {{NEWROOT}}{{SETTINGS_FILE}}
+        else
+            busybox printf '%s\n' "$1" > {{NEWROOT}}{{SETTINGS_FILE}}
+        fi || msg "WARNING: writing {{SETTINGS_FILE}} failed"
+    }
+
+    # True when no folder between $UPPER and its entry $1 is a link, so a move
+    # or removal of $1 stays inside the upper. Past such a link the path is
+    # not the upper's (the overlay shows the link), so it is left alone.
+    inside_upper() {
+        local rest="$1"
+        while :; do
+            case "$rest" in
+                */*) rest="${rest%/*}" ;;
+                *) return 0 ;;
+            esac
+            [ -L "$UPPER/$rest" ] && return 1
+        done
+    }
+
+    # True when $1 is a path below /etc as a request may name it: relative, not
+    # empty, and without "..", "." or empty components.
+    settings_path_ok() {
+        case "$1" in ""|/*|*//*|*/) return 1 ;; esac
+        case "/$1/" in */../*|*/./*) return 1 ;; esac
+        return 0
+    }
+
+    # True when every folder between the folder $1 and its entry $2 is a real
+    # folder or does not exist yet.
+    aside_way_clear() {
+        local rest="$2"
+        while :; do
+            case "$rest" in
+                */*) rest="${rest%/*}" ;;
+                *) return 0 ;;
+            esac
+            [ -L "$1/$rest" ] && return 1
+            [ -e "$1/$rest" ] && [ ! -d "$1/$rest" ] && return 1
+        done
+    }
+
+    # Set ASIDE to a free name in this boot's set-aside folder for the upper's
+    # entry $1: $1 when nothing is in its way, else $1.1, $1.2, ... (a reset
+    # below an earlier one, or a reset after a restore, finds its place
+    # taken). The list's own name is never used, also not as a folder.
+    # Returns 1 when no name is free.
+    aside_name() {
+        local base="$SETTINGS/{{SETTINGS_SET_ASIDE_DIR}}/$BOOT_ID" name="$1" try n=0
+        case "$name" in
+            {{SETTINGS_MOVED_LIST}}/*) name="{{SETTINGS_MOVED_LIST}}.1/${name#*/}" ;;
+        esac
+        try="$name"
+        while [ "$n" -le 100 ]; do
+            if [ "$try" != "{{SETTINGS_MOVED_LIST}}" ] && [ ! -e "$base/$try" ] && [ ! -L "$base/$try" ] \
+                && aside_way_clear "$base" "$try"; then
+                ASIDE="$try"
+                return 0
+            fi
+            n=$((n + 1))
+            try="$name.$n"
+        done
+        return 1
+    }
+
+    # Add the line $1 to this boot's {{SETTINGS_MOVED_LIST}} (a failure is only a warning).
+    # Written before the move, so a power loss in between leaves a line for a
+    # path that may still be in the upper, never a moved path left unlisted.
+    list_moved() {
+        busybox printf '%s\n' "$1" >> "$SETTINGS/{{SETTINGS_SET_ASIDE_DIR}}/$BOOT_ID/{{SETTINGS_MOVED_LIST}}" \
+            || msg "WARNING: listing $1 in {{SETTINGS_MOVED_LIST}} failed"
+    }
+
+    # Take back the last line of this boot's {{SETTINGS_MOVED_LIST}} after a move failed.
+    unlist_moved() {
+        busybox sed -i '$d' "$SETTINGS/{{SETTINGS_SET_ASIDE_DIR}}/$BOOT_ID/{{SETTINGS_MOVED_LIST}}" \
+            || msg "WARNING: removing a line from {{SETTINGS_MOVED_LIST}} failed; it names a path that was not moved"
+    }
+
+    # Move the upper's entry $1 (relative to /etc), whatever it is, to this
+    # boot's set-aside folder and list it there. Nothing to do when absent.
+    set_aside() {
+        local from="$UPPER/$1" base="$SETTINGS/{{SETTINGS_SET_ASIDE_DIR}}/$BOOT_ID" to
+        [ -e "$from" ] || [ -L "$from" ] || return 0
+        if ! inside_upper "$1"; then
+            msg "WARNING: not touching /etc/$1: a folder on the way to it in the stored settings is a link"
+            return 0
+        fi
+        if ! busybox mkdir -p "$base" || ! aside_name "$1"; then
+            SETTINGS_REASON="there is no free place in ${base#{{NEWROOT}}} to set /etc/$1 aside"
+            return 1
+        fi
+        to="$base/$ASIDE"
+        [ "$ASIDE" = "$1" ] || msg "WARNING: ${base#{{NEWROOT}}}/$1 is taken; /etc/$1 is set aside as $ASIDE"
+        list_moved "$ASIDE"
+        if ! busybox mkdir -p "${to%/*}" || ! busybox mv "$from" "$to"; then
+            unlist_moved
+            SETTINGS_REASON="setting aside /etc/$1 from the stored settings failed"
+            return 1
+        fi
+        msg "Set aside /etc/$1 from the stored settings; the root's own shows now. Moved to ${to#{{NEWROOT}}}"
+    }
+
+    # Remove the upper's entry $1 (relative to /etc), a file generated from the
+    # root. Nothing to do when absent.
+    remove_generated() {
+        [ -e "$UPPER/$1" ] || [ -L "$UPPER/$1" ] || return 0
+        if ! inside_upper "$1"; then
+            msg "WARNING: not touching /etc/$1: a folder on the way to it in the stored settings is a link"
+            return 0
+        fi
+        if ! busybox rm -rf "$UPPER/$1"; then
+            SETTINGS_REASON="removing /etc/$1 from the stored settings failed"
+            return 1
+        fi
+        msg "Removed /etc/$1 from the stored settings; it is generated from the root."
+    }
+
+    # LevitateOS: remove the trust store's hash links directly in the upper's
+    # folder $1 (relative to /etc): entries named <8 lowercase hex digits>.<digits>
+    # that are links or whiteouts. They come from the root's trust store; a
+    # copy in the upper would point at an old bundle or hide a new one.
+    # Everything else, and the folder, stays.
+    remove_hash_links() {
+        local dir="$UPPER/$1" entry name count=0
+        [ -d "$dir" ] && [ ! -L "$dir" ] || return 0
+        inside_upper "$1/x" || return 0
+        for entry in "$dir"/*; do
+            name="${entry##*/}"
+            case "$name" in
+                [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f].[0-9]*) ;;
+                *) continue ;;
+            esac
+            case "${name#*.}" in *[!0-9]*) continue ;; esac
+            if [ -L "$entry" ] || [ -c "$entry" ]; then
+                if ! busybox rm -f "$entry"; then
+                    SETTINGS_REASON="removing /etc/$1/$name from the stored settings failed"
+                    return 1
+                fi
+                count=$((count + 1))
+            fi
+        done
+        [ "$count" -eq 0 ] || msg "Removed $count trust store hash links from /etc/$1 in the stored settings; they come from the root."
+    }
+
+    # Put the saved upper $1 ({{SETTINGS_SAVED_PREFIX}}<serial>) in place of the current
+    # one, which goes to this boot's set-aside folder as "{{SETTINGS_UPPER}}" (or
+    # "{{SETTINGS_UPPER}}.1", ... when that name is taken).
+    restore_saved() {
+        local serial saved="$SETTINGS/$1" base="$SETTINGS/{{SETTINGS_SET_ASIDE_DIR}}/$BOOT_ID" away
+        case "$1" in
+            {{SETTINGS_SAVED_PREFIX}}*) serial="${1#{{SETTINGS_SAVED_PREFIX}}}" ;;
+            *) serial="" ;;
+        esac
+        case "$serial" in
+            ""|*[!0-9]*)
+                msg "WARNING: ignoring the settings request 'restore $1': not {{SETTINGS_SAVED_PREFIX}}<serial>"
+                return 0
+                ;;
+        esac
+        if [ -L "$saved" ] || [ ! -d "$saved" ]; then
+            msg "WARNING: ignoring the settings request 'restore $1': ${saved#{{NEWROOT}}} does not exist"
+            return 0
+        fi
+        if ! busybox mkdir -p "$base" || ! aside_name "{{SETTINGS_UPPER}}"; then
+            SETTINGS_REASON="there is no free place in ${base#{{NEWROOT}}} for the current settings, so $1 cannot be restored"
+            return 1
+        fi
+        away="$base/$ASIDE"
+        list_moved "$ASIDE"
+        if ! busybox mv "$UPPER" "$away"; then
+            unlist_moved
+            SETTINGS_REASON="moving the current settings aside to restore $1 failed"
+            return 1
+        fi
+        if ! busybox mv "$saved" "$UPPER"; then
+            if busybox mv "$away" "$UPPER"; then
+                unlist_moved
+            else
+                msg "WARNING: moving the current settings back from ${away#{{NEWROOT}}} failed"
+            fi
+            SETTINGS_REASON="moving $1 into place failed"
+            return 1
+        fi
+        if ! busybox rm -rf "$WORK" || ! busybox mkdir -m 0755 "$WORK"; then
+            SETTINGS_REASON="making a fresh overlay work folder after restoring $1 failed"
+            return 1
+        fi
+        msg "Restored the settings saved as $1. The settings before it are in ${away#{{NEWROOT}}}"
+    }
+
+    # Apply the requests file: the last restore line first, then each reset
+    # line. The file is removed once every request is applied; after a
+    # failure it stays for the next boot.
+    apply_requests() {
+        local file="$SETTINGS/{{SETTINGS_REQUESTS}}" line restore=""
+        [ -e "$file" ] || [ -L "$file" ] || return 0
+        if [ -L "$file" ] || [ ! -f "$file" ]; then
+            msg "WARNING: ${file#{{NEWROOT}}} is not a regular file; ignoring and removing it"
+            busybox rm -rf "$file" || msg "WARNING: removing ${file#{{NEWROOT}}} failed"
+            return 0
+        fi
+        while IFS= read -r line || [ -n "$line" ]; do
+            case "$line" in
+                "restore "*)
+                    [ -n "$restore" ] && msg "WARNING: more than one restore request; only the last one is applied"
+                    restore="${line#restore }"
+                    ;;
+                "reset "*|"") ;;
+                *) msg "WARNING: ignoring the unknown settings request '$line'" ;;
+            esac
+        done < "$file"
+        if [ -n "$restore" ]; then
+            restore_saved "$restore" || { SETTINGS_REASON="$SETTINGS_REASON (the requests stay for the next boot)"; return 1; }
+        fi
+        while IFS= read -r line || [ -n "$line" ]; do
+            case "$line" in
+                "reset "*)
+                    if settings_path_ok "${line#reset }"; then
+                        set_aside "${line#reset }" || { SETTINGS_REASON="$SETTINGS_REASON (the requests stay for the next boot)"; return 1; }
+                    else
+                        msg "WARNING: ignoring the settings request '$line': the path must be relative to /etc, without '..'"
+                    fi
+                    ;;
+            esac
+        done < "$file"
+        busybox rm -f "$file" || msg "WARNING: removing ${file#{{NEWROOT}}} failed; its requests run again at the next boot"
+    }
+
+    # Mount the overlay on /etc with upper $1 and work folder $2.
+    settings_overlay() {
+        busybox mount -t overlay overlay \
+            -o "lowerdir={{NEWROOT}}/etc,upperdir=$1,workdir=$2,{{SETTINGS_OVERLAY_OPTIONS}}" {{NEWROOT}}/etc \
+            || { SETTINGS_REASON="mounting the settings overlay on /etc failed"; return 1; }
+    }
+
+    # The stored settings: prepare the upper, apply the requests, take out
+    # what comes from the root, mount.
+    settings_shared() {
+        local dir path
+        UPPER="$SETTINGS/{{SETTINGS_UPPER}}"
+        WORK="$SETTINGS/{{SETTINGS_WORK}}"
+        for dir in "$UPPER" "$WORK"; do
+            if [ -L "$dir" ]; then
+                SETTINGS_REASON="${dir#{{NEWROOT}}} is a link, not a folder"
+                return 1
+            fi
+            [ -d "$dir" ] && continue
+            if ! busybox mkdir -p "${dir%/*}" || ! busybox mkdir -m 0755 "$dir"; then
+                SETTINGS_REASON="creating ${dir#{{NEWROOT}}} failed"
+                return 1
+            fi
+        done
+        apply_requests || return 1
+        for path in {{SETTINGS_SET_ASIDE}}; do
+            set_aside "$path" || return 1
+        done
+        for path in {{SETTINGS_REMOVE}}; do
+            remove_generated "$path" || return 1
+        done
+        if [ -n "$HASH_LINKS" ]; then
+            remove_hash_links "$HASH_LINKS" || return 1
+        fi
+        settings_overlay "$UPPER" "$WORK" || return 1
+        SETTINGS_WORD={{SETTINGS_SHARED}}
+        msg "Settings in /etc are shared by both roots (stored in /{{SETTINGS_DIR}}/{{SETTINGS_UPPER}})."
+    }
+
+    # The shipped settings: an upper on the /run tmpfs holding only the stored
+    # account files that pass the check. The stored settings are not touched.
+    settings_temporary() {
+        local stored="$SETTINGS/{{SETTINGS_UPPER}}" file why left=""
+        UPPER={{NEWROOT}}{{SETTINGS_TEMPORARY_DIR}}/{{SETTINGS_UPPER}}
+        WORK={{NEWROOT}}{{SETTINGS_TEMPORARY_DIR}}/{{SETTINGS_WORK}}
+        if ! busybox mkdir -p {{NEWROOT}}{{SETTINGS_TEMPORARY_DIR}} || ! busybox mkdir -m 0755 "$UPPER" "$WORK"; then
+            SETTINGS_REASON="creating {{SETTINGS_TEMPORARY_DIR}} failed"
+            return 1
+        fi
+        for file in {{SETTINGS_ACCOUNT_FILES}}; do
+            [ -e "$stored/$file" ] || [ -L "$stored/$file" ] || continue
+            why=""
+            if [ -L "$stored" ] || [ -L "$stored/$file" ] || [ ! -f "$stored/$file" ]; then
+                why="not a regular file"
+            elif [ ! -s "$stored/$file" ]; then
+                why="empty"
+            else
+                case " {{SETTINGS_ACCOUNT_FILES_WITH_ROOT}} " in
+                    *" $file "*) busybox grep -q '^root:' "$stored/$file" || why="no root: line" ;;
+                esac
+            fi
+            if [ -z "$why" ] && ! busybox cp -p "$stored/$file" "$UPPER/$file"; then
+                busybox rm -f "$UPPER/$file"
+                why="copying it failed"
+            fi
+            if [ -n "$why" ]; then
+                msg "WARNING: the stored /etc/$file is left out ($why); this boot uses the root's own /etc/$file"
+                left="${left:+$left, }$file ($why)"
+            fi
+        done
+        settings_overlay "$UPPER" "$WORK" || return 1
+        [ -n "$left" ] && SETTINGS_NOTE="stored account files left out, the root's own are used: $left"
+        SETTINGS_WORD={{SETTINGS_TEMPORARY}}
+        msg "This boot uses the settings the root ships ({{SETTINGS_TEMPORARY_OPTION}}); changes to /etc are lost at restart. The stored settings stay in /{{SETTINGS_DIR}}/{{SETTINGS_UPPER}}."
+    }
+
+    # The bare root first: without it recab could only read the root through
+    # /, where /etc is the overlay, so no bind means no overlay.
+    settings_mount() {
+        if ! busybox mkdir -p {{NEWROOT}}{{BOOTED_BIND}} \
+            || ! busybox mount --bind {{NEWROOT}} {{NEWROOT}}{{BOOTED_BIND}}; then
+            SETTINGS_REASON="binding the booted root at {{BOOTED_BIND}} failed"
+            return 1
+        fi
+        if ! busybox mount -o remount,bind,ro {{NEWROOT}}{{BOOTED_BIND}}; then
+            busybox umount {{NEWROOT}}{{BOOTED_BIND}} || msg "WARNING: unmounting {{BOOTED_BIND}} failed"
+            SETTINGS_REASON="making {{BOOTED_BIND}} read-only failed"
+            return 1
+        fi
+        if ! busybox grep -q '[[:space:]]overlay$' /proc/filesystems; then
+            SETTINGS_REASON="the kernel has no overlay filesystem"
+            return 1
+        fi
+        BOOT_ID="$(busybox cat /proc/sys/kernel/random/boot_id)"
+        case "$BOOT_ID" in
+            ""|*[!0-9a-f-]*) SETTINGS_REASON="the boot id cannot be read"; return 1 ;;
+        esac
+        if [ -n "$SETTINGS_TEMPORARY" ]; then
+            settings_temporary
+        else
+            settings_shared
+        fi
+    }
+
+    if settings_mount; then
+        settings_state "$SETTINGS_WORD" "$SETTINGS_NOTE"
+    else
+        msg "WARNING: settings in /etc are locked: $SETTINGS_REASON. /etc is the root's own, read-only; the stored settings in /{{SETTINGS_DIR}} are not used at this boot."
+        settings_state {{SETTINGS_LOCKED}} "$SETTINGS_REASON"
+    fi
 
     # The other root is unlocked: writable, mounted read-write. Nothing about
     # it stops the boot; recab copy can recreate it from the booted root.

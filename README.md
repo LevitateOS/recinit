@@ -72,6 +72,48 @@ The init treats the root in one of two ways, by the kernel command line:
   checks it (at most 60 seconds) and mounts it read-write at
   `/run/recab/other`. If the other root is missing, ambiguous, or cannot be
   checked or mounted, the boot goes on without it.
+
+  `/etc` on an A/B root is the computer's settings, shared by both roots: an
+  overlay whose upper is `/var/lib/recab/etc/upper`. After `/var`, the homes,
+  `/run` and `/tmp` are mounted, and before the other root, the init:
+
+  1. binds the booted root, not recursive and read-only, at
+     `/run/recab/booted` (recab reads the root there, without `/etc`'s
+     overlay or anything else mounted in it); without this bind there is no
+     overlay;
+  2. creates `upper` and `work` in `/var/lib/recab/etc` when missing;
+  3. applies `/var/lib/recab/etc/requests` and removes it: first a
+     `restore before-<serial>` (the current upper moves to
+     `set-aside/<boot id>/upper`, the saved one takes its place, the work
+     folder starts empty), then each `reset <path>` (the path is set aside);
+  4. sets aside the paths that always come from the root (fstab, os-release,
+     recab's `90-recab-immutable.conf` drop-ins) and removes the ones generated
+     from it (`ld.so.cache`, `mtab`, `.updated`, `udev/hwdb.bin`, the account
+     lock files `group+`, `gshadow+`, `passwd+`, `shadow+` that a stopped write
+     left, and the trust store output: `pki/ca-trust/extracted` when the rootfs given to recinit
+     has it, else `ssl/certs`). With `pki/ca-trust/extracted` (LevitateOS) it
+     also removes the trust store's hash links directly in
+     `pki/tls/certs`: entries named `<8 lowercase hex digits>.<digits>` that
+     are links or whiteouts; everything else there, and the folder, stays.
+     "Set aside" moves a path to `/var/lib/recab/etc/set-aside/<boot id>/`
+     and lists it in `.recab-moved` there, before the move. When that name is
+     taken there (a reset below an earlier one, a reset after a restore, a
+     path called `.recab-moved`), it uses `<name>.1`, `<name>.2`, ... and
+     lists that name; a taken name never stops the boot. The same holds for
+     the restore's `upper`;
+  5. mounts `overlay` on `/etc` with `index=off,metacopy=off,redirect_dir=off,xino=off`
+     and writes `shared` to `/run/recab/settings`.
+
+  With `recab.settings=temporary` (recab's "shipped settings" entries) steps
+  2 to 4 are skipped: the upper and work folders are on `/run`, and the upper
+  holds only the stored `passwd`, `group`, `shadow`, `gshadow`, `subuid` and
+  `subgid` that are regular files, not empty and (the first three) have a
+  `root:` line. A file left out is named on the console and on line 2 of
+  `/run/recab/settings`, which says `temporary`. A problem with the settings
+  (the bind, the folders, a request, the overlay, no overlay in the kernel)
+  never stops the boot: `/etc` stays the root's own, read-only, and
+  `/run/recab/settings` says `locked` with the reason on line 2. The names and
+  lists are `src/installed.rs` constants, which recab reads too.
 - Without it (a mutable install) the one root is mounted with `ro` plus the
   command line's `rootflags=`, and there is no other root.
 

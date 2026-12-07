@@ -84,6 +84,9 @@ pub const INSTALL_INIT_APPLETS: &[&str] = &[
     "printf",
     "wc",
     "timeout",
+    "grep",
+    "umount",
+    "sed",
 ];
 
 pub fn build_install_initramfs(config: &InstallConfig, verbose: bool) -> Result<()> {
@@ -152,6 +155,7 @@ pub fn build_install_initramfs(config: &InstallConfig, verbose: bool) -> Result<
                 crate::installed::IMMUTABLE_INIT_MARKER.to_string(),
             ),
         ]);
+        vars.extend(settings_template_vars(&config.rootfs));
         write_init(INSTALLED_TEMPLATE, vars, root)
     })?;
 
@@ -163,6 +167,64 @@ pub fn build_install_initramfs(config: &InstallConfig, verbose: bool) -> Result<
     }
 
     Ok(())
+}
+
+/// The installed init's values for the settings overlay on /etc
+/// (`crate::installed`). The list of generated paths and the hash-link
+/// folder depend on the root's trust store, read from `rootfs`. Paths are
+/// joined by spaces for the init's `for` loops; none holds a space or a glob
+/// character.
+fn settings_template_vars(rootfs: &Path) -> Vec<(String, String)> {
+    use crate::installed as i;
+    [
+        (
+            "SETTINGS_TEMPORARY_OPTION",
+            i::SETTINGS_TEMPORARY_OPTION.to_string(),
+        ),
+        ("SETTINGS_DIR", i::SETTINGS_DIR.to_string()),
+        ("SETTINGS_UPPER", i::SETTINGS_UPPER.to_string()),
+        ("SETTINGS_WORK", i::SETTINGS_WORK.to_string()),
+        (
+            "SETTINGS_SET_ASIDE_DIR",
+            i::SETTINGS_SET_ASIDE_DIR.to_string(),
+        ),
+        ("SETTINGS_MOVED_LIST", i::SETTINGS_MOVED_LIST.to_string()),
+        ("SETTINGS_REQUESTS", i::SETTINGS_REQUESTS.to_string()),
+        (
+            "SETTINGS_SAVED_PREFIX",
+            i::SETTINGS_SAVED_PREFIX.to_string(),
+        ),
+        ("BOOTED_BIND", i::BOOTED_BIND.to_string()),
+        ("SETTINGS_FILE", i::SETTINGS_FILE.to_string()),
+        ("SETTINGS_SHARED", i::SETTINGS_SHARED.to_string()),
+        ("SETTINGS_TEMPORARY", i::SETTINGS_TEMPORARY.to_string()),
+        ("SETTINGS_LOCKED", i::SETTINGS_LOCKED.to_string()),
+        (
+            "SETTINGS_TEMPORARY_DIR",
+            i::SETTINGS_TEMPORARY_DIR.to_string(),
+        ),
+        (
+            "SETTINGS_OVERLAY_OPTIONS",
+            i::SETTINGS_OVERLAY_OPTIONS.to_string(),
+        ),
+        (
+            "SETTINGS_ACCOUNT_FILES",
+            i::SETTINGS_ACCOUNT_FILES.join(" "),
+        ),
+        (
+            "SETTINGS_ACCOUNT_FILES_WITH_ROOT",
+            i::SETTINGS_ACCOUNT_FILES_WITH_ROOT.join(" "),
+        ),
+        ("SETTINGS_SET_ASIDE", i::SETTINGS_SET_ASIDE.join(" ")),
+        ("SETTINGS_REMOVE", i::settings_remove(rootfs).join(" ")),
+        (
+            "SETTINGS_HASH_LINKS",
+            i::hash_links(rootfs).unwrap_or_default().to_string(),
+        ),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v))
+    .collect()
 }
 
 /// Copy `name` from the rootfs to `usr/sbin/<name>` with its ELF interpreter

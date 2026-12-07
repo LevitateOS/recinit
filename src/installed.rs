@@ -9,6 +9,138 @@ pub const IMMUTABLE_CONFIG: &str = "usr/lib/recab/immutable";
 pub const OTHER_FSCK_SECS: u32 = 60;
 pub const IMMUTABLE_INIT_MARKER: &str = "# recab-immutable-v4";
 
+// ---------------------------------------------------------------------------
+// Settings in /etc on an A/B root. /etc is the computer's settings: one
+// overlay upper on the shared /var, mounted on the root's /etc by the
+// installed init and shared by both roots. The rest of the root stays locked.
+// ---------------------------------------------------------------------------
+
+/// The kernel option of the "shipped settings" entries: the init mounts the
+/// overlay with an empty upper on /run (plus the checked account files of the
+/// stored upper) and leaves the stored settings untouched.
+pub const SETTINGS_TEMPORARY_OPTION: &str = "recab.settings=temporary";
+/// The settings folder, relative to the root (on the shared /var). It holds
+/// `upper`, `work`, `set-aside/<boot id>/`, `before-<serial>/` and `requests`.
+pub const SETTINGS_DIR: &str = "var/lib/recab/etc";
+/// The overlay upper inside [`SETTINGS_DIR`]: what this computer changed in /etc.
+pub const SETTINGS_UPPER: &str = "upper";
+/// The overlay work folder inside [`SETTINGS_DIR`].
+pub const SETTINGS_WORK: &str = "work";
+/// The folder inside [`SETTINGS_DIR`] that receives what the init moves out of
+/// the upper, one folder per boot named by the boot id
+/// (`/proc/sys/kernel/random/boot_id`).
+pub const SETTINGS_SET_ASIDE_DIR: &str = "set-aside";
+/// The list in each set-aside folder: one /etc-relative path per line, in the
+/// order the paths were moved. A whole upper moved away by a restore request
+/// is listed as `upper`.
+pub const SETTINGS_MOVED_LIST: &str = ".recab-moved";
+/// The requests file inside [`SETTINGS_DIR`], applied and removed by the next
+/// boot: lines `reset <etc-relative path>` and `restore before-<serial>`.
+pub const SETTINGS_REQUESTS: &str = "requests";
+/// The prefix of a saved upper inside [`SETTINGS_DIR`] (`before-<serial>`).
+pub const SETTINGS_SAVED_PREFIX: &str = "before-";
+/// The booted root bound without anything mounted in it, read-only. recab
+/// reads the root here, never at `/`, where /etc is the overlay.
+pub const BOOTED_BIND: &str = "/run/recab/booted";
+/// The settings state of this boot: line 1 is [`SETTINGS_SHARED`],
+/// [`SETTINGS_TEMPORARY`] or [`SETTINGS_LOCKED`]; line 2, when present, is the
+/// reason (locked) or a note (temporary: account files left out).
+pub const SETTINGS_FILE: &str = "/run/recab/settings";
+/// The overlay on /etc uses the stored upper.
+pub const SETTINGS_SHARED: &str = "shared";
+/// The overlay on /etc uses an upper on /run; changes are lost at restart.
+pub const SETTINGS_TEMPORARY: &str = "temporary";
+/// No overlay: /etc is the root's own, read-only.
+pub const SETTINGS_LOCKED: &str = "locked";
+/// Where a temporary boot keeps its upper and work folders (on the /run tmpfs).
+pub const SETTINGS_TEMPORARY_DIR: &str = "/run/recab/etc-temporary";
+/// The overlay options besides the three folders. The lower /etc is another
+/// filesystem at every switch between the roots and changes offline at every
+/// copy and update; the overlay allows that only while these features were
+/// never used on the upper, so they are spelled out rather than left to the
+/// kernel's defaults.
+pub const SETTINGS_OVERLAY_OPTIONS: &str = "index=off,metacopy=off,redirect_dir=off,xino=off";
+/// The account files a temporary boot copies from the stored upper, each only
+/// when it is a regular file and not empty.
+pub const SETTINGS_ACCOUNT_FILES: &[&str] =
+    &["passwd", "group", "shadow", "gshadow", "subuid", "subgid"];
+/// The account files of [`SETTINGS_ACCOUNT_FILES`] that must also hold a
+/// `root:` line to be copied.
+pub const SETTINGS_ACCOUNT_FILES_WITH_ROOT: &[&str] = &["passwd", "group", "shadow"];
+
+/// Paths (relative to /etc) that always come from the root and may be
+/// someone's edit: when the upper holds one (a file, a link, a folder, a
+/// whiteout or an opaque folder), the init moves it to the set-aside folder of
+/// this boot. They name the root's partition (fstab), identify the release
+/// (os-release) or are recab's policy for a locked root.
+pub const SETTINGS_SET_ASIDE: &[&str] = &[
+    "fstab",
+    "os-release",
+    "systemd/system/systemd-remount-fs.service.d/90-recab-immutable.conf",
+    "systemd/system/systemd-update-done.service.d/90-recab-immutable.conf",
+    "systemd/system/systemd-firstboot.service.d/90-recab-immutable.conf",
+    "systemd/system/ldconfig.service.d/90-recab-immutable.conf",
+    "systemd/system/systemd-hwdb-update.service.d/90-recab-immutable.conf",
+    "NetworkManager/conf.d/90-recab-immutable.conf",
+];
+
+/// Paths (relative to /etc) that are generated from the root and can be made
+/// again: when the upper holds one, the init removes it. The account files'
+/// `<file>+` names are the lock files busybox, shadow-utils and Recipe make
+/// while they change accounts; at boot nothing can hold them, so one left in
+/// the upper is from a write that stopped. The trust store output of the OS
+/// is added by [`settings_remove`].
+pub const SETTINGS_REMOVE: &[&str] = &[
+    "ld.so.cache",
+    "mtab",
+    ".updated",
+    "udev/hwdb.bin",
+    "group+",
+    "gshadow+",
+    "passwd+",
+    "shadow+",
+];
+
+/// LevitateOS's trust store output (`update-ca-trust`), relative to /etc.
+pub const CA_TRUST_EXTRACTED: &str = "pki/ca-trust/extracted";
+/// AcornOS's trust store output (`update-ca-certificates`), relative to /etc.
+pub const SSL_CERTS: &str = "ssl/certs";
+
+/// The trust store output of the root at `rootfs`, relative to /etc:
+/// [`CA_TRUST_EXTRACTED`] when `etc/pki/ca-trust/extracted` is a folder there
+/// (LevitateOS), else [`SSL_CERTS`] when `etc/ssl/certs` exists (AcornOS),
+/// else none. A copy in the upper would hide the bundle of every later
+/// release, so each boot starts from the one the root ships.
+pub fn trust_store_output(rootfs: &std::path::Path) -> Option<&'static str> {
+    let etc = rootfs.join("etc");
+    if std::fs::symlink_metadata(etc.join(CA_TRUST_EXTRACTED)).is_ok_and(|m| m.is_dir()) {
+        Some(CA_TRUST_EXTRACTED)
+    } else if std::fs::symlink_metadata(etc.join(SSL_CERTS)).is_ok() {
+        Some(SSL_CERTS)
+    } else {
+        None
+    }
+}
+
+/// LevitateOS's folder of trust store hash links, relative to /etc: the
+/// init removes from the upper the entries directly in it named
+/// `<8 lowercase hex digits>.<digits>` that are links or whiteouts.
+pub const CA_HASH_LINKS: &str = "pki/tls/certs";
+
+/// [`CA_HASH_LINKS`] for a root whose trust store output is
+/// [`CA_TRUST_EXTRACTED`] (LevitateOS), else none.
+pub fn hash_links(rootfs: &std::path::Path) -> Option<&'static str> {
+    (trust_store_output(rootfs) == Some(CA_TRUST_EXTRACTED)).then_some(CA_HASH_LINKS)
+}
+
+/// Everything the init removes from the upper for the root at `rootfs`:
+/// [`SETTINGS_REMOVE`] and the root's trust store output.
+pub fn settings_remove(rootfs: &std::path::Path) -> Vec<&'static str> {
+    let mut paths = SETTINGS_REMOVE.to_vec();
+    paths.extend(trust_store_output(rootfs));
+    paths
+}
+
 #[cfg(feature = "inspect")]
 #[derive(Debug)]
 pub struct InstalledArchive {
