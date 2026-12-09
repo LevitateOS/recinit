@@ -31,6 +31,12 @@ pub struct InstallConfig {
 
     /// Gzip compression level (1-9)
     pub gzip_level: u32,
+
+    /// The early-microcode archive, written uncompressed in front of the gzip
+    /// stream so the kernel loads it first. None for an image without
+    /// microcode (the builder passes the bytes it assembled from the
+    /// variant's microcode packages).
+    pub microcode: Option<Vec<u8>>,
 }
 
 /// The installed init template shipped with recinit.
@@ -157,7 +163,9 @@ pub fn build_install_initramfs(config: &InstallConfig, verbose: bool) -> Result<
         ]);
         vars.extend(settings_template_vars(&config.rootfs));
         write_init(INSTALLED_TEMPLATE, vars, root)
-    })?;
+    },
+        config.microcode.as_deref().unwrap_or_default(),
+    )?;
 
     if verbose {
         let size = fs::metadata(&config.output)?.len();

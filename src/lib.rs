@@ -18,6 +18,8 @@ pub mod live;
 pub mod installed;
 #[cfg(feature = "builder")]
 mod modules;
+#[cfg(any(feature = "builder", feature = "inspect"))]
+pub mod microcode;
 #[cfg(feature = "builder")]
 mod tiny;
 

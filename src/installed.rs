@@ -147,22 +147,37 @@ pub struct InstalledArchive {
     pub kernel_release: String,
     pub files: std::collections::BTreeMap<String, String>,
     pub machines: std::collections::BTreeSet<u16>,
+    /// The CPU vendors an uncompressed early-microcode archive in front of
+    /// the gzip stream carries; empty for an image without microcode.
+    pub microcode: std::collections::BTreeSet<String>,
 }
 
-/// Parse the whole gzip/newc archive. Duplicate entries, unsafe paths, malformed
+/// Parse the whole installed initramfs. It may start with one uncompressed
+/// early-microcode archive (see `microcode`), which is skipped after checking
+/// it holds nothing but the vendor blobs; the gzip/newc archive follows.
+/// Duplicate entries, unsafe paths, malformed
 /// trailers and truncated streams must not hide a different executable /init.
 #[cfg(feature = "inspect")]
 pub fn inspect_installed(path: &std::path::Path) -> std::io::Result<InstalledArchive> {
     use sha2::{Digest, Sha256};
     use std::collections::{BTreeMap, BTreeSet};
-    use std::io::{self, BufReader, Read};
+    use std::io::{self, BufReader, Read, Seek};
     let invalid = || {
         io::Error::new(
             io::ErrorKind::InvalidData,
             "invalid installed initramfs or unsupported A/B boot protocol (needs v4)",
         )
     };
-    let mut archive = flate2::bufread::GzDecoder::new(BufReader::new(std::fs::File::open(path)?));
+    let mut file = std::fs::File::open(path)?;
+    let mut magic = [0u8; 6];
+    file.read_exact(&mut magic).map_err(|_| invalid())?;
+    let microcode = if &magic == b"070701" {
+        crate::microcode::parse_prefix(&mut file).map_err(|_| invalid())?
+    } else {
+        file.rewind().map_err(|_| invalid())?;
+        BTreeSet::new()
+    };
+    let mut archive = flate2::bufread::GzDecoder::new(BufReader::new(file));
     let mut names = BTreeSet::new();
     let mut files = BTreeMap::new();
     let mut machines = BTreeSet::new();
@@ -220,6 +235,7 @@ pub fn inspect_installed(path: &std::path::Path) -> std::io::Result<InstalledArc
                 kernel_release: release.ok_or_else(invalid)?,
                 files,
                 machines,
+                microcode,
             });
         }
         let name = std::str::from_utf8(&name)

@@ -56,6 +56,13 @@ enum Commands {
         /// release media.
         #[arg(long)]
         test_hooks: Option<PathBuf>,
+
+        /// An uncompressed early-microcode cpio archive, checked for the two
+        /// vendor blobs and written in front of the gzip stream so the kernel
+        /// loads microcode first. Leave it out for an image without
+        /// microcode (the builder passes the archive it assembles).
+        #[arg(long)]
+        microcode: Option<PathBuf>,
     },
 
     /// Build the busybox initramfs that boots an installed system (either distro)
@@ -79,7 +86,26 @@ enum Commands {
         /// Gzip compression level (1-9)
         #[arg(long, default_value_t = DEFAULT_GZIP_LEVEL)]
         gzip_level: u32,
+
+        /// An uncompressed early-microcode cpio archive, checked for the two
+        /// vendor blobs and written in front of the gzip stream so the kernel
+        /// loads microcode first. Leave it out for an image without
+        /// microcode (the builder passes the archive it assembles).
+        #[arg(long)]
+        microcode: Option<PathBuf>,
     },
+}
+
+/// Read and check `--microcode`, or say on stderr that the image carries no
+/// early microcode.
+fn load_microcode(path: Option<PathBuf>) -> Result<Option<Vec<u8>>> {
+    match path {
+        Some(path) => Ok(Some(recinit::microcode::read_archive(&path)?)),
+        None => {
+            eprintln!("no --microcode: the image carries no early CPU microcode");
+            Ok(None)
+        }
+    }
 }
 
 fn main() -> Result<()> {
@@ -95,6 +121,7 @@ fn main() -> Result<()> {
             boot_banner,
             gzip_level,
             test_hooks,
+            microcode,
         } => build_tiny_initramfs(
             &TinyConfig {
                 modules_dir,
@@ -104,6 +131,7 @@ fn main() -> Result<()> {
                 boot_banner,
                 gzip_level,
                 test_hooks,
+                microcode: load_microcode(microcode)?,
             },
             verbose,
         ),
@@ -113,6 +141,7 @@ fn main() -> Result<()> {
             modules_dir,
             output,
             gzip_level,
+            microcode,
         } => build_install_initramfs(
             &InstallConfig {
                 rootfs,
@@ -120,6 +149,7 @@ fn main() -> Result<()> {
                 modules_dir,
                 output,
                 gzip_level,
+                microcode: load_microcode(microcode)?,
             },
             verbose,
         ),

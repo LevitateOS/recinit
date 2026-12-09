@@ -14,11 +14,14 @@ const CPIO_HEADER_MAGIC: &str = "070701";
 
 /// Build an initramfs at `output`: `fill` populates a private scratch tree
 /// (removed whatever happens), which is archived to a temporary file next to
-/// `output` and renamed into place only once it is complete.
+/// `output` and renamed into place only once it is complete. `prefix` is
+/// written raw in front of the gzip stream: the early-microcode archive, or
+/// empty for an image without microcode.
 pub(crate) fn build_archive(
     output: &Path,
     gzip_level: u32,
     fill: impl FnOnce(&Path) -> Result<()>,
+    prefix: &[u8],
 ) -> Result<()> {
     let dir = output
         .parent()
@@ -35,7 +38,15 @@ pub(crate) fn build_archive(
     let archive = tempfile::Builder::new()
         .prefix(".initramfs-")
         .tempfile_in(dir)?;
-    build_cpio(scratch.path(), archive.path(), gzip_level)?;
+    {
+        let mut file = File::options()
+            .write(true)
+            .open(archive.path())
+            .with_context(|| format!("writing {}", archive.path().display()))?;
+        use std::io::Write;
+        file.write_all(prefix)?;
+        build_cpio(scratch.path(), &mut file, gzip_level)?;
+    }
     // A temporary file is private; the initramfs is an ordinary readable file.
     fs::set_permissions(archive.path(), fs::Permissions::from_mode(0o644))?;
     archive
@@ -44,10 +55,8 @@ pub(crate) fn build_archive(
     Ok(())
 }
 
-/// Write `root` as a gzip-compressed newc cpio archive.
-fn build_cpio(root: &Path, output: &Path, gzip_level: u32) -> Result<()> {
-    let file =
-        File::create(output).with_context(|| format!("Failed to create {}", output.display()))?;
+/// Write `root` as a gzip-compressed newc cpio archive appended to `file`.
+fn build_cpio(root: &Path, file: &mut File, gzip_level: u32) -> Result<()> {
     let encoder = GzEncoder::new(file, Compression::new(gzip_level));
     let mut writer = CpioWriter::new(encoder);
 
@@ -72,18 +81,33 @@ fn build_cpio(root: &Path, output: &Path, gzip_level: u32) -> Result<()> {
     writer
         .finish()?
         .finish()
-        .with_context(|| format!("finishing {}", output.display()))?;
+        .context("finishing the initramfs archive")?;
     Ok(())
 }
 
-struct CpioWriter<W: Write> {
+pub(crate) struct CpioWriter<W: Write> {
     writer: W,
     next_ino: u32,
 }
 
 impl<W: Write> CpioWriter<W> {
-    fn new(writer: W) -> Self {
+    pub(crate) fn new(writer: W) -> Self {
         Self { writer, next_ino: 1 }
+    }
+
+    /// Append one member `name` with `mode` and `data`: directories carry no
+    /// data. Numbers are assigned in archive order, ownership is root and the
+    /// mtime is 0, so the same members always give the same bytes.
+    pub(crate) fn add_bytes(&mut self, name: &str, mode: u32, data: &[u8]) -> Result<()> {
+        let too_large = || anyhow::anyhow!("'{name}' is too large for a newc archive (4 GiB at most)");
+        let filesize = u32::try_from(data.len()).map_err(|_| too_large())?;
+        let ino = self.next_ino;
+        self.next_ino += 1;
+        let nlink = if mode & 0o170000 == 0o040000 { 2 } else { 1 };
+        self.write_header(ino, mode, nlink, filesize, name)?;
+        self.writer.write_all(data)?;
+        self.write_padding(data.len())?;
+        Ok(())
     }
 
     fn add_entry(&mut self, path: &Path, name: &str) -> Result<()> {
@@ -183,7 +207,7 @@ impl<W: Write> CpioWriter<W> {
         Ok(())
     }
 
-    fn finish(mut self) -> Result<W> {
+    pub(crate) fn finish(mut self) -> Result<W> {
         // TRAILER!!! entry marks end of archive
         self.write_header(0, 0, 1, 0, "TRAILER!!!")?;
 

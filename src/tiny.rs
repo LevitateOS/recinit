@@ -38,6 +38,12 @@ pub struct TinyConfig {
     /// Gzip compression level (1-9)
     pub gzip_level: u32,
 
+    /// The early-microcode archive, written uncompressed in front of the gzip
+    /// stream so the kernel loads it first. None for an image without
+    /// microcode (the builder passes the bytes it assembled from the
+    /// variant's microcode packages).
+    pub microcode: Option<Vec<u8>>,
+
     /// The test hooks: None for a release medium. Some(tree) for a test
     /// medium; the init copies `tree` into the live root and imports the
     /// BOOT_INJECT payload.
@@ -96,7 +102,9 @@ pub fn build_tiny_initramfs(config: &TinyConfig, verbose: bool) -> Result<()> {
         }
         let module_vars = install_boot_modules(&config.modules_dir, LIVE_MODULES, root, "lib/modules", verbose)?;
         create_init_script(config, &module_vars, root, verbose)
-    })?;
+    },
+        config.microcode.as_deref().unwrap_or_default(),
+    )?;
 
     if verbose {
         let size = fs::metadata(&config.output)?.len();
