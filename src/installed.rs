@@ -8,6 +8,13 @@ pub const IMMUTABLE_CONFIG: &str = "usr/lib/recab/immutable";
 /// it boots on without mounting that root.
 pub const OTHER_FSCK_SECS: u32 = 60;
 pub const IMMUTABLE_INIT_MARKER: &str = "# recab-immutable-v4";
+/// The installed init's unlock step for LUKS2 roots: the init carries
+/// `open_luks` and `# recinit-luks2-v1` in its `/init`, and `cryptsetup` with
+/// its libraries in the archive. recab's `init` and `update` (and recupdate's
+/// `apply`) refuse an encrypted root's initramfs without them.
+pub const LUKS_INIT_MARKER: &str = "# recinit-luks2-v1";
+/// `cryptsetup` in the installed initramfs, relative to the archive root.
+pub const LUKS_CRYPTSETUP: &str = "usr/sbin/cryptsetup";
 
 // ---------------------------------------------------------------------------
 // Settings in /etc on an A/B root. /etc is the computer's settings: one
@@ -150,6 +157,8 @@ pub struct InstalledArchive {
     /// The CPU vendors an uncompressed early-microcode archive in front of
     /// the gzip stream carries; empty for an image without microcode.
     pub microcode: std::collections::BTreeSet<String>,
+    /// The installed `/init`'s text (at most 1 MiB, checked while parsing).
+    pub init_text: String,
 }
 
 /// Parse the whole installed initramfs. It may start with one uncompressed
@@ -182,6 +191,7 @@ pub fn inspect_installed(path: &std::path::Path) -> std::io::Result<InstalledArc
     let mut files = BTreeMap::new();
     let mut machines = BTreeSet::new();
     let mut release = None;
+    let mut init_text = String::new();
     let mut total = 0u64;
     let mut executable_init = false;
     loop {
@@ -236,6 +246,7 @@ pub fn inspect_installed(path: &std::path::Path) -> std::io::Result<InstalledArc
                 files,
                 machines,
                 microcode,
+                init_text,
             });
         }
         let name = std::str::from_utf8(&name)
@@ -310,6 +321,7 @@ pub fn inspect_installed(path: &std::path::Path) -> std::io::Result<InstalledArc
                 return Err(invalid());
             }
             release = Some(versions[0].to_string());
+            init_text = text.to_string();
             executable_init = true;
         }
         archive.read_exact(&mut padding[..((4 - size % 4) % 4) as usize])?;
@@ -318,6 +330,34 @@ pub fn inspect_installed(path: &std::path::Path) -> std::io::Result<InstalledArc
 #[cfg(feature = "inspect")]
 pub fn check_immutable_initramfs(path: &std::path::Path) -> std::io::Result<()> {
     inspect_installed(path).map(|_| ())
+}
+
+/// Whether `archive` (see [`inspect_installed`]) can unlock an encrypted
+/// root: its `/init` carries the unlock step and it ships `cryptsetup`.
+#[cfg(feature = "inspect")]
+pub fn has_luks_unlock(archive: &InstalledArchive) -> bool {
+    archive.files.contains_key(LUKS_CRYPTSETUP) && archive.init_text.lines().any(|l| l == LUKS_INIT_MARKER)
+}
+
+/// Refuse an initramfs that cannot unlock an encrypted root, naming what it
+/// lacks. Plain disks boot with it anyway; encrypted ones would not.
+#[cfg(feature = "inspect")]
+pub fn check_luks_unlock_initramfs(path: &std::path::Path) -> std::io::Result<()> {
+    let archive = inspect_installed(path)?;
+    if has_luks_unlock(&archive) {
+        return Ok(());
+    }
+    let mut missing = Vec::new();
+    if !archive.init_text.lines().any(|l| l == LUKS_INIT_MARKER) {
+        missing.push(format!("the unlock step ({LUKS_INIT_MARKER} in /init)"));
+    }
+    if !archive.files.contains_key(LUKS_CRYPTSETUP) {
+        missing.push(format!("{LUKS_CRYPTSETUP} and its libraries"));
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        format!("no unlock for an encrypted root: missing {}", missing.join(" and ")),
+    ))
 }
 
 /// Content/type identity of a module tree; independent of build-host ownership

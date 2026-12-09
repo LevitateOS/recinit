@@ -61,10 +61,12 @@ pub const INSTALL_DIRS: &[&str] = &[
 
 /// Programs the init runs from the rootfs, installed at `usr/sbin/<name>`
 /// with their libraries. `blkid` must be util-linux's: busybox's cannot
-/// read `PARTUUID`.
-pub const ROOTFS_TOOLS: &[&str] = &["blkid", "e2fsck"];
+/// read `PARTUUID`. `cryptsetup` unlocks LUKS2 containers at boot; the
+/// kernel's dm-crypt is built in, so no module is listed for it.
+pub const ROOTFS_TOOLS: &[&str] = &["blkid", "e2fsck", "cryptsetup"];
 
-/// Busybox applets the installed init runs.
+/// Busybox applets the installed init runs (`loadkmap` loads the console
+/// keymap for the passphrase prompt).
 pub const INSTALL_INIT_APPLETS: &[&str] = &[
     "sh",
     "mount",
@@ -93,6 +95,7 @@ pub const INSTALL_INIT_APPLETS: &[&str] = &[
     "grep",
     "umount",
     "sed",
+    "loadkmap",
 ];
 
 pub fn build_install_initramfs(config: &InstallConfig, verbose: bool) -> Result<()> {
@@ -116,6 +119,7 @@ pub fn build_install_initramfs(config: &InstallConfig, verbose: bool) -> Result<
         for tool in ROOTFS_TOOLS {
             install_tool(&config.rootfs, tool, root)?;
         }
+        install_keymaps(&config.rootfs, root, verbose)?;
         // Last, so busybox only fills in what the rootfs tools do not provide.
         let applets = setup_busybox(&config.busybox_path, root)?;
         let missing: Vec<&str> = INSTALL_INIT_APPLETS
@@ -160,9 +164,14 @@ pub fn build_install_initramfs(config: &InstallConfig, verbose: bool) -> Result<
                 "IMMUTABLE_INIT_MARKER".to_string(),
                 crate::installed::IMMUTABLE_INIT_MARKER.to_string(),
             ),
+            (
+                "LUKS_INIT_MARKER".to_string(),
+                crate::installed::LUKS_INIT_MARKER.to_string(),
+            ),
         ]);
         vars.extend(settings_template_vars(&config.rootfs));
-        write_init(INSTALLED_TEMPLATE, vars, root)
+        write_init(INSTALLED_TEMPLATE, vars, root)?;
+        check_installed_init(&root.join("init"))
     },
         config.microcode.as_deref().unwrap_or_default(),
     )?;
@@ -237,8 +246,7 @@ fn settings_template_vars(rootfs: &Path) -> Vec<(String, String)> {
 
 /// Copy `name` from the rootfs to `usr/sbin/<name>` with its ELF interpreter
 /// and every library it needs, each at the path it has in the rootfs.
-fn install_tool(rootfs: &Path, name: &str, root: &Path) -> Result<()> {
-    let rel = ["usr/sbin", "usr/bin", "sbin", "bin"]
+fn install_tool(rootfs: &Path, name: &str, root: &Path) -> Result<()> {    let rel = ["usr/sbin", "usr/bin", "sbin", "bin"]
         .iter()
         .map(|dir| Path::new(dir).join(name))
         .find(|rel| rootfs.join(rel).is_symlink() || rootfs.join(rel).exists())
@@ -268,6 +276,62 @@ fn install_tool(rootfs: &Path, name: &str, root: &Path) -> Result<()> {
             )
         })?;
         copy_preserving(rootfs, found.strip_prefix(rootfs)?, root)?;
+    }
+    Ok(())
+}
+
+/// Bundle the console keymaps for the passphrase prompt: every
+/// `usr/share/recinit/kmaps/<name>.bmap` the rootfs carries (binary keymaps,
+/// as `loadkeys -b` writes them; the OS recipes drop them there). Without any
+/// the init warns and uses the US layout.
+fn install_keymaps(rootfs: &Path, root: &Path, verbose: bool) -> Result<()> {
+    let source = rootfs.join("usr/share/recinit/kmaps");
+    let entries = match fs::read_dir(&source) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            bail!("reading {}: {err}", source.display());
+        }
+    };
+    let dir = root.join("usr/share/recinit/kmaps");
+    let mut count = 0;
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.ends_with(".bmap") {
+            continue;
+        }
+        fs::create_dir_all(&dir)?;
+        fs::copy(entry.path(), dir.join(&name))
+            .with_context(|| format!("copying {}", entry.path().display()))?;
+        count += 1;
+    }
+    if verbose && count > 0 {
+        println!("  {count} console keymaps bundled for the passphrase prompt");
+    }
+    Ok(())
+}
+
+/// Check a rendered installed `/init`: it carries the unlock step, and the
+/// shell parses it.
+fn check_installed_init(init: &Path) -> Result<()> {
+    let text = fs::read_to_string(init).with_context(|| format!("reading {}", init.display()))?;
+    if !text.lines().any(|l| l == crate::installed::LUKS_INIT_MARKER) {
+        bail!(
+            "the rendered installed /init lacks the unlock step ({}); templates/init_installed.template must keep it",
+            crate::installed::LUKS_INIT_MARKER
+        );
+    }
+    let output = std::process::Command::new("sh")
+        .arg("-n")
+        .arg(init)
+        .output()
+        .context("running `sh -n` on the rendered /init")?;
+    if !output.status.success() {
+        bail!(
+            "the rendered /init does not parse (`sh -n`): {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
     }
     Ok(())
 }

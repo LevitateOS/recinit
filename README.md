@@ -63,9 +63,10 @@ systems: it loads the storage modules, finds `root=PARTUUID|UUID|LABEL=` (with
 a deadline), runs `e2fsck -p` on ext2/3/4, mounts read-only and `switch_root`s
 to `/sbin/init`. A failure reboots when the command line has
 `rd.emergency=reboot` and opens a shell otherwise. `blkid`
-(util-linux) and `e2fsck` are copied from `--rootfs` with their libraries,
-found through each binary's own ELF interpreter, so the rootfs may be glibc or
-musl. No LUKS/LVM.
+(util-linux), `e2fsck` and `cryptsetup` are copied from `--rootfs` with their
+libraries, found through each binary's own ELF interpreter, so the rootfs may
+be glibc or musl. dm-crypt needs no module (it is built into the kernel),
+and no LVM.
 
 ```bash
 recinit build-install \
@@ -150,6 +151,8 @@ and ELF architectures.
 ### Live (`LIVE_MODULES`, build-tiny)
 
 Minimal modules for booting from ISO/CD:
+Storage drivers (NVMe, SATA, USB, virtio) and ext4/vfat. dm-crypt is built
+into the kernel, so no module is needed for LUKS; no LVM, xfs or btrfs.
 - Virtio (QEMU support)
 - SCSI/CDROM (ISO mounting)
 - NVMe/SATA (real hardware)
@@ -157,7 +160,8 @@ Minimal modules for booting from ISO/CD:
 
 ### Install (`INSTALL_MODULES`, build-install)
 
-Storage drivers (NVMe, SATA, USB, virtio) and ext4/vfat. No LUKS/LVM, xfs or btrfs.
+Storage drivers (NVMe, SATA, USB, virtio) and ext4/vfat. dm-crypt is built
+into the kernel, so no module is needed for LUKS; no LVM, xfs or btrfs.
 
 ## Init Script Templates
 

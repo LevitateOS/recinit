@@ -45,8 +45,10 @@ pub const LIVE_MODULES: &[&str] = &[
 ///
 /// Storage drivers and the filesystems recpart creates (ext4, vfat), so the
 /// root and the ESP mount on any hardware (NVMe, SATA, USB, virtio). Order
-/// does not matter: recinit loads dependencies first. No LUKS/LVM/xfs/btrfs
-/// modules: nothing in the initramfs or the installer uses them.
+/// does not matter: recinit loads dependencies first. dm-crypt needs no
+/// module: it is built into the kernel, and the unlock uses the rootfs's
+/// `cryptsetup`, copied into the initramfs with its libraries. No LVM/xfs/
+/// btrfs modules: nothing in the initramfs or the installer uses them.
 pub const INSTALL_MODULES: &[&str] = &[
     // Virtio core (QEMU support)
     "virtio",

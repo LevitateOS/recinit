@@ -5,12 +5,24 @@
 # system's init or libc. Paths and command-line words come from recinit's
 # protocol (src/live.rs).
 {{IMMUTABLE_INIT_MARKER}}
+{{LUKS_INIT_MARKER}}
 # recab-kernel-release={{KERNEL_RELEASE}}
 #
 # With {{IMMUTABLE_OPTION}} (an A/B root) the booted root is locked: its block
 # device is set read-only and it is mounted read-only. The other root, named
 # by the slot marker, is unlocked: its device is made writable and it is
 # mounted read-write at /run/recab/other. The other root never stops the boot.
+#
+# Disk encryption (LUKS2): a root, /var or other-root partition whose type is
+# `crypto_LUKS` is opened before anything reads it, and the rest runs on the
+# mapping `/dev/mapper/luks-<partuuid>`. The root asks once, on the console,
+# for its passphrase or the recovery key; /var and the other root open with
+# the new root's disk key (`usr/lib/recab/disk.key`), /var falling back to
+# the passphrase when the key is refused. The other root never prompts: when
+# its key is refused the boot goes on without it. A partition that is not
+# `crypto_LUKS` boots exactly as before.
+# `recinit.keymap=<name>` loads a bundled console keymap for the prompt when
+# the initramfs carries it, else warns and uses the US layout.
 #
 # /etc on an A/B root is the computer's settings, shared by both roots: an
 # overlay whose upper is /{{SETTINGS_DIR}}/{{SETTINGS_UPPER}} on /var. Before the
@@ -49,6 +61,36 @@ msg() {
     fi
 }
 
+# say TEXT: straight to the console. msg() writes to /dev/kmsg, which the
+# console shows only above the printk level; the prompt lowers that level, so
+# text the person must read never goes through msg().
+say() { busybox echo "initramfs: $1" > /dev/console; msg "$1"; }
+
+# open_luks DEV NAME LABEL MODE [FILE]: open a LUKS container as NAME.
+# MODE prompt asks on the console (three tries); MODE key opens with the disk
+# key in FILE and never prompts. The printk level is lowered only while the
+# passphrase is typed, and restored before returning, so fail() text shows.
+open_luks() {
+    busybox mkdir -p /run/cryptsetup
+    if [ "$4" = key ]; then
+        [ -f "$5" ] || return 1
+        DM_DISABLE_UDEV=1 /usr/sbin/cryptsetup open --key-slot 2 --key-file "$5" "$1" "$2"
+        return $?
+    fi
+    read -r PRINTK_SAVED < /proc/sys/kernel/printk
+    busybox echo 1 > /proc/sys/kernel/printk
+    say "$3 is encrypted. Type its passphrase or the recovery key (keyboard: ${KEYMAP:-us})."
+    rc=1
+    DM_DISABLE_UDEV=1 /usr/sbin/cryptsetup open --tries 3 "$1" "$2" && rc=0
+    if [ "$rc" -ne 0 ] && [ -n "$KEYMAP" ] && [ -f /usr/share/recinit/kmaps/us.bmap ]; then
+        say "Trying again with the US keyboard layout."
+        busybox loadkmap < /usr/share/recinit/kmaps/us.bmap
+        DM_DISABLE_UDEV=1 /usr/sbin/cryptsetup open --tries 3 "$1" "$2" && rc=0
+    fi
+    busybox echo "$PRINTK_SAVED" > /proc/sys/kernel/printk
+    return $rc
+}
+
 fail() {
     msg "ERROR: $1"
     if [ -n "$FAIL_REBOOT" ]; then
@@ -77,6 +119,7 @@ ROOT_FLAGS=""
 FAIL_REBOOT=""
 IMMUTABLE=""
 SETTINGS_TEMPORARY=""
+KEYMAP=""
 for param in $(busybox cat /proc/cmdline); do
     case "$param" in
         root=*) ROOT="${param#root=}" ;;
@@ -85,6 +128,12 @@ for param in $(busybox cat /proc/cmdline); do
         {{FAIL_REBOOT_OPTION}}) FAIL_REBOOT=1 ;;
         {{IMMUTABLE_OPTION}}) IMMUTABLE=1 ;;
         {{SETTINGS_TEMPORARY_OPTION}}) SETTINGS_TEMPORARY=1 ;;
+        recinit.keymap=*)
+            case "${param#recinit.keymap=}" in
+                ""|*[!a-z0-9_-]*) say "WARNING: ignoring the console keymap '${param#recinit.keymap=}': names are lower-case letters, digits, - and _" ;;
+                *) KEYMAP="${param#recinit.keymap=}" ;;
+            esac
+            ;;
     esac
 done
 [ -n "$ROOT" ] || fail "no root= on the kernel command line"
@@ -95,6 +144,16 @@ if [ -n "$IMMUTABLE" ]; then
 fi
 
 [ "$(busybox uname -r)" = "{{KERNEL_RELEASE}}" ] || fail "Kernel and initramfs releases differ"
+
+# The console keymap for the passphrase prompt, when the install chose one.
+if [ -n "$KEYMAP" ]; then
+    if [ -f "/usr/share/recinit/kmaps/$KEYMAP.bmap" ]; then
+        busybox loadkmap < "/usr/share/recinit/kmaps/$KEYMAP.bmap" \
+            || say "WARNING: the console keymap $KEYMAP could not be loaded; using the US layout."
+    else
+        say "WARNING: the console keymap $KEYMAP is not in the initramfs; using the US layout."
+    fi
+fi
 
 # Storage drivers and filesystems, dependencies first, stored uncompressed for
 # busybox insmod. A module the kernel already has reports EEXIST.
@@ -149,6 +208,16 @@ case "$ROOT" in
 esac
 msg "Root device: $DEV"
 
+# An encrypted root: open it first, then read the filesystem from the mapping.
+if [ "$(/usr/sbin/blkid -c /dev/null -o value -s TYPE "$DEV")" = crypto_LUKS ]; then
+    PARTUUID="$(/usr/sbin/blkid -c /dev/null -o value -s PARTUUID "$DEV")"
+    NAME="luks-$(busybox echo "$PARTUUID" | busybox tr 'A-Z' 'a-z')"
+    open_luks "$DEV" "$NAME" "The root partition" prompt \
+        || fail "The root partition could not be unlocked. Reboot to try again; from the live medium, 'cryptsetup open $DEV root' accepts the passphrase or the recovery key."
+    DEV="/dev/mapper/$NAME"
+    [ -n "$ROOT_FSTYPE" ] || ROOT_FSTYPE="$(/usr/sbin/blkid -c /dev/null -o value -s TYPE "$DEV")"
+fi
+
 [ -n "$ROOT_FSTYPE" ] || ROOT_FSTYPE="$(/usr/sbin/blkid -c /dev/null -o value -s TYPE "$DEV")"
 if [ -n "$IMMUTABLE" ]; then
     busybox blockdev --setrw "$DEV" || fail "Enabling unmounted root filesystem checks failed"
@@ -193,6 +262,18 @@ if [ -n "$IMMUTABLE" ]; then
     done
     [ "$(busybox readlink -f "$STATE_DEV")" != "$(busybox readlink -f "$DEV")" ] \
         || fail "The locked root and the writable /var are the same partition"
+    # An encrypted /var opens with this root's disk key; when the key is
+    # missing or refused, the passphrase is asked instead. /var is required.
+    if [ "$(/usr/sbin/blkid -c /dev/null -o value -s TYPE "$STATE_DEV")" = crypto_LUKS ]; then
+        STATE_PARTUUID="$(/usr/sbin/blkid -c /dev/null -o value -s PARTUUID "$STATE_DEV")"
+        STATE_NAME="luks-$(busybox echo "$STATE_PARTUUID" | busybox tr 'A-Z' 'a-z')"
+        if ! open_luks "$STATE_DEV" "$STATE_NAME" "The /var partition" key "{{NEWROOT}}/usr/lib/recab/disk.key"; then
+            say "The /var partition does not accept this root's disk key; type the passphrase."
+            open_luks "$STATE_DEV" "$STATE_NAME" "The /var partition" prompt \
+                || fail "The /var partition could not be unlocked. Reboot to try again; from the live medium, 'cryptsetup open $STATE_DEV var' accepts the passphrase or the recovery key."
+        fi
+        STATE_DEV="/dev/mapper/$STATE_NAME"
+    fi
     [ "$(/usr/sbin/blkid -c /dev/null -o value -s TYPE "$STATE_DEV")" = ext4 ] \
         || fail "The /var partition is not ext4"
     /usr/sbin/e2fsck -p "$STATE_DEV"
@@ -593,6 +674,21 @@ if [ -n "$IMMUTABLE" ]; then
     if [ -n "$OTHER_DEV" ] && [ "$(busybox readlink -f "$OTHER_DEV")" = "$(busybox readlink -f "$DEV")" ]; then
         msg "WARNING: the other root is the booted root; not mounting it"
         OTHER_DEV=""
+    fi
+    if [ -n "$OTHER_DEV" ]; then
+        # An encrypted other root opens with this root's disk key, never with
+        # a prompt: a failure only leaves it unmounted, like every other
+        # other-root problem.
+        if [ "$(/usr/sbin/blkid -c /dev/null -o value -s TYPE "$OTHER_DEV")" = crypto_LUKS ]; then
+            OTHER_PARTUUID="$(/usr/sbin/blkid -c /dev/null -o value -s PARTUUID "$OTHER_DEV")"
+            OTHER_NAME="luks-$(busybox echo "$OTHER_PARTUUID" | busybox tr 'A-Z' 'a-z')"
+            if open_luks "$OTHER_DEV" "$OTHER_NAME" "The other root" key "{{NEWROOT}}/usr/lib/recab/disk.key"; then
+                OTHER_DEV="/dev/mapper/$OTHER_NAME"
+            else
+                msg "WARNING: the other root $OTHER_DEV does not accept this root's disk key; not mounting it"
+                OTHER_DEV=""
+            fi
+        fi
     fi
     if [ -n "$OTHER_DEV" ]; then
         busybox blockdev --setrw "$OTHER_DEV" || msg "WARNING: making the other root $OTHER_DEV writable failed"
