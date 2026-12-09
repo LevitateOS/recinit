@@ -20,8 +20,9 @@
 #      root there);
 #   2. creates the upper and work folders when missing;
 #   3. applies /{{SETTINGS_DIR}}/{{SETTINGS_REQUESTS}} and removes it: first a
-#      `restore {{SETTINGS_SAVED_PREFIX}}<serial>` (the current upper goes to the
-#      set-aside folder), then each `reset <path>` (the path goes there);
+#      `restore {{SETTINGS_SAVED_PREFIX}}<serial>` (the saved upper is copied
+#      over the current one, which goes to the set-aside folder; the saved
+#      copy stays), then each `reset <path>` (the path goes there);
 #   4. sets aside the paths that always come from the root and removes the
 #      ones generated from it (on LevitateOS also the trust store's hash links
 #      in pki/tls/certs). "Set aside" moves a path to
@@ -111,7 +112,7 @@ done
 find_device() {
     MATCHED_DEV="$(/usr/sbin/blkid -c /dev/null -t "$1" -o device)"
     [ -n "$MATCHED_DEV" ] || return 1
-    [ "$(busybox printf '%s\n' "$MATCHED_DEV" | busybox wc -l)" -eq 1 ] || fail "Partition identity is ambiguous"
+    [ "$(busybox printf '%s\n' "$MATCHED_DEV" | busybox wc -l)" -eq 1 ] || fail "Partition identity is ambiguous: $1 matches more than one device ($(busybox printf '%s' "$MATCHED_DEV" | busybox tr '\n' ' ')); detach the cloned disk"
     return 0
 }
 
@@ -377,9 +378,10 @@ if [ -n "$IMMUTABLE" ]; then
         [ "$count" -eq 0 ] || msg "Removed $count trust store hash links from /etc/$1 in the stored settings; they come from the root."
     }
 
-    # Put the saved upper $1 ({{SETTINGS_SAVED_PREFIX}}<serial>) in place of the current
-    # one, which goes to this boot's set-aside folder as "{{SETTINGS_UPPER}}" (or
-    # "{{SETTINGS_UPPER}}.1", ... when that name is taken).
+    # Copy the saved upper $1 ({{SETTINGS_SAVED_PREFIX}}<serial>) over the
+    # current one, which goes to this boot's set-aside folder as
+    # "{{SETTINGS_UPPER}}" (or "{{SETTINGS_UPPER}}.1", ... when that name is
+    # taken). The saved copy stays, so it can be restored again.
     restore_saved() {
         local serial saved="$SETTINGS/$1" base="$SETTINGS/{{SETTINGS_SET_ASIDE_DIR}}/$BOOT_ID" away
         case "$1" in
@@ -407,20 +409,21 @@ if [ -n "$IMMUTABLE" ]; then
             SETTINGS_REASON="moving the current settings aside to restore $1 failed"
             return 1
         fi
-        if ! busybox mv "$saved" "$UPPER"; then
+        if ! busybox mkdir -m 0755 "$UPPER" || ! busybox cp -a "$saved/." "$UPPER/"; then
+            busybox rm -rf "$UPPER"
             if busybox mv "$away" "$UPPER"; then
                 unlist_moved
             else
                 msg "WARNING: moving the current settings back from ${away#{{NEWROOT}}} failed"
             fi
-            SETTINGS_REASON="moving $1 into place failed"
+            SETTINGS_REASON="copying $1 into place failed"
             return 1
         fi
         if ! busybox rm -rf "$WORK" || ! busybox mkdir -m 0755 "$WORK"; then
             SETTINGS_REASON="making a fresh overlay work folder after restoring $1 failed"
             return 1
         fi
-        msg "Restored the settings saved as $1. The settings before it are in ${away#{{NEWROOT}}}"
+        msg "Restored the settings saved as $1 (the saved copy stays for another restore). The settings before it are in ${away#{{NEWROOT}}}"
     }
 
     # Apply the requests file: the last restore line first, then each reset
@@ -581,7 +584,7 @@ if [ -n "$IMMUTABLE" ]; then
             # Not find_device: an ambiguous other root is skipped, not fatal.
             OTHER_DEV="$(/usr/sbin/blkid -c /dev/null -t "$OTHER" -o device)"
             if [ "$(busybox printf '%s\n' "$OTHER_DEV" | busybox wc -l)" -ne 1 ]; then
-                [ -n "$OTHER_DEV" ] && msg "WARNING: more than one partition is $OTHER; not mounting the other root"
+                [ -n "$OTHER_DEV" ] && msg "WARNING: more than one partition is $OTHER ($(busybox printf '%s' "$OTHER_DEV" | busybox tr '\n' ' ')); not mounting the other root"
                 OTHER_DEV=""
             fi
             ;;
