@@ -181,6 +181,7 @@ pub fn inspect_installed(path: &std::path::Path) -> std::io::Result<InstalledArc
     let mut magic = [0u8; 6];
     file.read_exact(&mut magic).map_err(|_| invalid())?;
     let microcode = if &magic == b"070701" {
+        file.rewind().map_err(|_| invalid())?;
         crate::microcode::parse_prefix(&mut file).map_err(|_| invalid())?
     } else {
         file.rewind().map_err(|_| invalid())?;
