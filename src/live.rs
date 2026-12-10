@@ -252,7 +252,7 @@ pub fn test_hook_findings(path: &std::path::Path) -> std::io::Result<Vec<String>
 /// newc archive, such as the `.initrd` section of a live UKI); `what` names it
 /// in errors.
 #[cfg(feature = "inspect")]
-pub fn test_hook_findings_in(what: &str, source: impl std::io::BufRead) -> std::io::Result<Vec<String>> {
+pub fn test_hook_findings_in(what: &str, mut source: impl std::io::BufRead) -> std::io::Result<Vec<String>> {
     use std::io::{self, Read};
     let invalid = |why: &str| {
         io::Error::new(
@@ -260,6 +260,17 @@ pub fn test_hook_findings_in(what: &str, source: impl std::io::BufRead) -> std::
             format!("{what} is not a gzip-compressed newc archive: {why}"),
         )
     };
+    // An initramfs may start with one uncompressed early-microcode newc
+    // archive; peek at the first bytes without consuming them, then skip the
+    // archive so the gzip stream follows.
+    let has_microcode = {
+        let head = source.fill_buf()?;
+        head.len() >= 6 && &head[..6] == b"070701"
+    };
+    if has_microcode {
+        crate::microcode::parse_prefix(&mut source)
+            .map_err(|err| invalid(&format!("{err:#}")))?;
+    }
     let mut archive = flate2::bufread::GzDecoder::new(source);
     let tree = TEST_HOOKS_DIR.trim_start_matches('/');
     let label = BOOT_INJECTION_ISO_LABEL.as_bytes();
