@@ -22,7 +22,8 @@
 # its key is refused the boot goes on without it. A partition that is not
 # `crypto_LUKS` boots exactly as before.
 # `recinit.keymap=<name>` loads a bundled console keymap for the prompt when
-# the initramfs carries it, else warns and uses the US layout.
+# the initramfs carries it, else warns and uses the US layout. With a keymap
+# every other try uses the US layout.
 #
 # /etc on an A/B root is the computer's settings, shared by both roots: an
 # overlay whose upper is /{{SETTINGS_DIR}}/{{SETTINGS_UPPER}} on /var. Before the
@@ -62,13 +63,18 @@ msg() {
 }
 
 # say TEXT: straight to the console. msg() writes to /dev/kmsg, which the
-# console shows only above the printk level; the prompt lowers that level, so
-# text the person must read never goes through msg().
+# console shows only above the printk level. The installed entries boot with
+# `quiet loglevel=3` and the prompt lowers the level further, so text the
+# person must read never goes through msg() alone.
 say() { busybox echo "initramfs: $1" > /dev/console; msg "$1"; }
 
 # open_luks DEV NAME LABEL MODE [FILE]: open a LUKS container as NAME.
-# MODE prompt asks on the console (three tries); MODE key opens with the disk
-# key in FILE and never prompts. The printk level is lowered only while the
+# MODE key opens with the disk key in FILE and never prompts. MODE prompt asks
+# on the screen and on every console the kernel command line names, all at
+# once: with `console=ttyS0` /dev/console is the serial port alone, and a
+# person in front of the screen would see nothing. The first right answer
+# counts. It fails when the tries of the screen or of /dev/console are used up,
+# or when no console takes input. The printk level is lowered only while the
 # passphrase is typed, and restored before returning, so fail() text shows.
 open_luks() {
     busybox mkdir -p /run/cryptsetup
@@ -77,32 +83,106 @@ open_luks() {
         DM_DISABLE_UDEV=1 /usr/sbin/cryptsetup open --key-slot 2 --key-file "$5" "$1" "$2"
         return $?
     fi
+    local consoles="tty0" main="" con pid pids="" left
+    for con in $(busybox cat /sys/class/tty/console/active); do
+        main="$con"
+        [ "$con" = tty0 ] || consoles="$consoles $con"
+    done
+    msg "$3 is encrypted; asking for its passphrase on: $consoles"
     read -r PRINTK_SAVED < /proc/sys/kernel/printk
     busybox echo 1 > /proc/sys/kernel/printk
-    say "$3 is encrypted. Type its passphrase or the recovery key (keyboard: ${KEYMAP:-us})."
-    rc=1
-    DM_DISABLE_UDEV=1 /usr/sbin/cryptsetup open --tries 3 "$1" "$2" && rc=0
-    if [ "$rc" -ne 0 ] && [ -n "$KEYMAP" ] && [ -f /usr/share/recinit/kmaps/us.bmap ]; then
-        say "Trying again with the US keyboard layout."
-        busybox loadkmap < /usr/share/recinit/kmaps/us.bmap
-        DM_DISABLE_UDEV=1 /usr/sbin/cryptsetup open --tries 3 "$1" "$2" && rc=0
+    busybox rm -rf /run/unlock
+    busybox mkdir -p /run/unlock
+    for con in $consoles; do
+        ask_passphrase "$con" "$main" "$1" "$2" "$3" < "/dev/$con" > "/dev/$con" 2>&1 &
+        pids="$pids $!"
+    done
+    while [ ! -e /run/unlock/opened ] && [ ! -e /run/unlock/refused ]; do
+        left=""
+        for pid in $pids; do
+            kill -0 "$pid" 2>/dev/null && left=1
+        done
+        [ -n "$left" ] || break
+        busybox sleep 1
+    done
+    # End the consoles that still wait: cryptsetup turns their echo back on.
+    for pid in $pids; do
+        kill "$pid" 2>/dev/null
+    done
+    for con in $consoles; do
+        [ -s "/run/unlock/$con" ] && kill "$(busybox cat "/run/unlock/$con")" 2>/dev/null
+    done
+    wait
+    if [ -e /run/unlock/opened ]; then
+        for con in $consoles; do
+            [ "$con" = "$(busybox cat /run/unlock/opened)" ] \
+                || busybox echo "$3 was unlocked on another console." > "/dev/$con"
+        done 2>/dev/null
     fi
     busybox echo "$PRINTK_SAVED" > /proc/sys/kernel/printk
-    return $rc
+    [ -e /run/unlock/opened ]
+}
+
+# ask_passphrase CONSOLE MAIN DEV NAME LABEL: ask on this process's terminal,
+# which is /dev/CONSOLE, up to six times. On the screen every other try uses
+# the US keyboard layout: the installer asks for the passphrase before it asks
+# for the layout, so the passphrase may have been typed with either, and the
+# same keys typed again then open the disk.
+ask_passphrase() {
+    local try=1 rc layout="$LAYOUT"
+    # The shell gives a command in the background /dev/null as its input.
+    exec 3<&0
+    busybox echo
+    busybox echo "$5 is encrypted. Type its passphrase or the recovery key and press Enter."
+    busybox echo "Nothing shows while you type; opening it takes a few seconds."
+    while [ "$try" -le 6 ]; do
+        if [ "$1" != tty0 ]; then
+            busybox echo "Try $try of 6."
+        elif [ "$try" -eq 1 ] || [ "$LAYOUT" = us ]; then
+            busybox echo "Try $try of 6. Keyboard layout: $layout"
+        else
+            busybox echo "Try $try of 6. Keyboard layout now: $layout. Type the same keys again: the passphrase may have been set with this layout."
+        fi
+        DM_DISABLE_UDEV=1 /usr/sbin/cryptsetup open --tries 1 "$3" "$4" <&3 &
+        busybox echo $! > "/run/unlock/$1"
+        wait $!
+        rc=$?
+        busybox rm -f "/run/unlock/$1"
+        case "$rc" in
+            0)
+                busybox echo "$5 is unlocked; the system starts."
+                busybox echo "$1" > /run/unlock/opened
+                return
+                ;;
+            2) ;;
+            1) return ;; # nothing can be read here: no such serial port
+            *) busybox echo "cryptsetup could not open $3 (exit $rc)."; break ;;
+        esac
+        try=$((try + 1))
+        if [ "$1" = tty0 ] && [ "$LAYOUT" != us ]; then
+            if [ "$layout" = us ]; then layout="$LAYOUT"; else layout=us; fi
+            busybox loadkmap < "/usr/share/recinit/kmaps/$layout.bmap" \
+                || busybox echo "WARNING: the keyboard layout $layout could not be loaded."
+        fi
+    done
+    busybox echo "$5 was not unlocked. Switch the computer off and on to try again."
+    if [ "$1" = tty0 ] || [ "$1" = "$2" ]; then
+        busybox echo > /run/unlock/refused
+    fi
 }
 
 fail() {
-    msg "ERROR: $1"
+    say "ERROR: $1"
     if [ -n "$FAIL_REBOOT" ]; then
-        msg "{{FAIL_REBOOT_OPTION}} is set: rebooting."
+        say "{{FAIL_REBOOT_OPTION}} is set: rebooting."
         busybox sync
         exec busybox reboot -f
     fi
     if [ -n "$IMMUTABLE" ]; then
-        msg "If this root was just updated or picked once, switch the computer off and on: the boot default starts."
-        msg "To start the other root, restart and pick it in the boot menu. To repair this root, start the other root and run 'recab copy'."
+        say "If this root was just updated or picked once, switch the computer off and on: the boot default starts."
+        say "To start the other root, restart and pick it in the boot menu. To repair this root, start the other root and run 'recab copy'."
     fi
-    msg "Dropping to an emergency shell. Leaving it stops the machine."
+    say "Dropping to an emergency shell. Leaving it stops the machine."
     exec busybox sh
 }
 
@@ -130,7 +210,7 @@ for param in $(busybox cat /proc/cmdline); do
         {{SETTINGS_TEMPORARY_OPTION}}) SETTINGS_TEMPORARY=1 ;;
         recinit.keymap=*)
             case "${param#recinit.keymap=}" in
-                ""|*[!a-z0-9_-]*) say "WARNING: ignoring the console keymap '${param#recinit.keymap=}': names are lower-case letters, digits, - and _" ;;
+                ""|*[!A-Za-z0-9._-]*) say "WARNING: ignoring the console keymap '${param#recinit.keymap=}': names are letters, digits, ., - and _" ;;
                 *) KEYMAP="${param#recinit.keymap=}" ;;
             esac
             ;;
@@ -146,12 +226,15 @@ fi
 [ "$(busybox uname -r)" = "{{KERNEL_RELEASE}}" ] || fail "Kernel and initramfs releases differ"
 
 # The console keymap for the passphrase prompt, when the install chose one.
+# LAYOUT is the layout the keyboard has, which the prompt names.
+LAYOUT=us
 if [ -n "$KEYMAP" ]; then
-    if [ -f "/usr/share/recinit/kmaps/$KEYMAP.bmap" ]; then
-        busybox loadkmap < "/usr/share/recinit/kmaps/$KEYMAP.bmap" \
-            || say "WARNING: the console keymap $KEYMAP could not be loaded; using the US layout."
-    else
+    if [ ! -f "/usr/share/recinit/kmaps/$KEYMAP.bmap" ]; then
         say "WARNING: the console keymap $KEYMAP is not in the initramfs; using the US layout."
+    elif busybox loadkmap < "/usr/share/recinit/kmaps/$KEYMAP.bmap"; then
+        LAYOUT="$KEYMAP"
+    else
+        say "WARNING: the console keymap $KEYMAP could not be loaded; using the US layout."
     fi
 fi
 

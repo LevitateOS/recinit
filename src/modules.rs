@@ -49,6 +49,12 @@ pub const LIVE_MODULES: &[&str] = &[
 /// module: it is built into the kernel, and the unlock uses the rootfs's
 /// `cryptsetup`, copied into the initramfs with its libraries. No LVM/xfs/
 /// btrfs modules: nothing in the initramfs or the installer uses them.
+///
+/// The passphrase prompt needs a keyboard before the root's own modules are
+/// there. i8042, USB HID and hid-generic are built in; the keyboards listed
+/// here are the ones hid-generic leaves to their own driver when the kernel
+/// has it (drivers/hid/hid-quirks.c, `hid_have_special_driver`), and the
+/// keyboards on an I2C bus and of a Hyper-V machine.
 pub const INSTALL_MODULES: &[&str] = &[
     // Virtio core (QEMU support)
     "virtio",
@@ -75,6 +81,13 @@ pub const INSTALL_MODULES: &[&str] = &[
     "ehci-hcd",
     "ehci-pci",
     "usb-storage",
+    // Keyboards for the passphrase prompt
+    "hid-asus",
+    "hid-elan",
+    "hid-lenovo",
+    "hid-rmi",
+    "i2c-hid-acpi",
+    "hyperv-keyboard",
     // Filesystems
     "ext4",
     "fat",

@@ -1,11 +1,13 @@
 //! The busybox initramfs that boots an installed system, for either distro:
 //! busybox, the storage modules, root's fsck and blkid taken from the rootfs
 //! with their libraries (found through each binary's own ELF interpreter, so
-//! any libc works), and an init script rendered from
+//! any libc works), the rootfs's console keymaps for the passphrase prompt,
+//! and an init script rendered from
 //! `templates/init_installed.template`. It knows nothing of the installed
 //! system's init.
 
 use anyhow::{bail, Context, Result};
+use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -18,7 +20,8 @@ use crate::tiny::write_init;
 
 #[derive(Debug, Clone)]
 pub struct InstallConfig {
-    /// The installed system's rootfs tree (fsck and blkid come from it).
+    /// The installed system's rootfs tree (fsck, blkid, cryptsetup and the
+    /// console keymaps come from it).
     pub rootfs: PathBuf,
 
     /// Static busybox binary
@@ -258,9 +261,10 @@ fn settings_template_vars(rootfs: &Path) -> Vec<(String, String)> {
     .collect()
 }
 
-/// Copy `name` from the rootfs to `usr/sbin/<name>` with its ELF interpreter
-/// and every library it needs, each at the path it has in the rootfs.
-fn install_tool(rootfs: &Path, name: &str, root: &Path) -> Result<()> {    let rel = ["usr/sbin", "usr/bin", "sbin", "bin"]
+/// The file of the rootfs program `name`, relative to the rootfs, its links
+/// followed inside the rootfs.
+fn find_program(rootfs: &Path, name: &str) -> Result<PathBuf> {
+    let rel = ["usr/sbin", "usr/bin", "sbin", "bin"]
         .iter()
         .map(|dir| Path::new(dir).join(name))
         .find(|rel| rootfs.join(rel).is_symlink() || rootfs.join(rel).exists())
@@ -270,7 +274,13 @@ fn install_tool(rootfs: &Path, name: &str, root: &Path) -> Result<()> {    let r
                 rootfs.display()
             )
         })?;
-    let file = resolve_in(rootfs, &rel)?;
+    resolve_in(rootfs, &rel)
+}
+
+/// Copy `name` from the rootfs to `usr/sbin/<name>` with its ELF interpreter
+/// and every library it needs, each at the path it has in the rootfs.
+fn install_tool(rootfs: &Path, name: &str, root: &Path) -> Result<()> {
+    let file = find_program(rootfs, name)?;
     if file.file_name().and_then(|n| n.to_str()) == Some("busybox") {
         bail!("rootfs {name} is a busybox applet; the installed initramfs needs the real {name} (util-linux / e2fsprogs)");
     }
@@ -294,36 +304,181 @@ fn install_tool(rootfs: &Path, name: &str, root: &Path) -> Result<()> {    let r
     Ok(())
 }
 
-/// Bundle the console keymaps for the passphrase prompt: every
-/// `usr/share/recinit/kmaps/<name>.bmap` the rootfs carries (binary keymaps,
-/// as `loadkeys -b` writes them; the OS recipes drop them there). Without any
-/// the init warns and uses the US layout.
+/// Where a rootfs keeps kbd's console keymaps: LevitateOS and EmberOS, then
+/// AcornOS.
+const KEYMAP_DIRS: &[&str] = &[
+    "usr/lib/kbd/keymaps",
+    "usr/share/kbd/keymaps",
+    "usr/share/keymaps",
+];
+
+/// Where the archive keeps the binary keymaps, `<name>.bmap`.
+const KMAPS_DIR: &str = "usr/share/recinit/kmaps";
+
+/// Put the console keymaps for the passphrase prompt into the archive: every
+/// keymap of the rootfs's kbd, made binary with the rootfs's own
+/// `loadkeys -u -b` (which only prints; it touches no console). busybox
+/// `loadkmap` loads them. The installer offers exactly these names, so a
+/// keymap chosen there is always here. A name kbd has twice is the one
+/// `loadkeys <name>` picks: `xkb/` comes before the rest.
+///
+/// A keymap that does not compile is left out with a line (the init names the
+/// layout it falls back to); no `us` keymap at all is an error, because the
+/// prompt offers the US layout on every other try.
 fn install_keymaps(rootfs: &Path, root: &Path, verbose: bool) -> Result<()> {
-    let source = rootfs.join("usr/share/recinit/kmaps");
-    let entries = match fs::read_dir(&source) {
-        Ok(entries) => entries,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => {
-            bail!("reading {}: {err}", source.display());
+    let mut found: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for dir in KEYMAP_DIRS {
+        let base = rootfs.join(dir);
+        if base.is_dir() {
+            collect_keymaps(&base.join("xkb"), &mut found)?;
+            collect_keymaps(&base, &mut found)?;
         }
-    };
-    let dir = root.join("usr/share/recinit/kmaps");
-    let mut count = 0;
-    for entry in entries {
-        let entry = entry?;
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if !name.ends_with(".bmap") {
-            continue;
-        }
-        fs::create_dir_all(&dir)?;
-        fs::copy(entry.path(), dir.join(&name))
-            .with_context(|| format!("copying {}", entry.path().display()))?;
-        count += 1;
     }
-    if verbose && count > 0 {
+    if found.is_empty() {
+        bail!(
+            "rootfs {} has no console keymaps ({}); the passphrase prompt needs kbd's",
+            rootfs.display(),
+            KEYMAP_DIRS.join(", ")
+        );
+    }
+
+    let loadkeys = RootfsProgram::find(rootfs, "loadkeys")?;
+    let dir = root.join(KMAPS_DIR);
+    fs::create_dir_all(&dir)?;
+    // Hundreds of short runs, so one thread per processor.
+    let keymaps: Vec<(&String, &PathBuf)> = found.iter().collect();
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let share = keymaps.len().div_ceil(threads);
+    let left_out = std::thread::scope(|scope| -> Result<Vec<String>> {
+        let workers: Vec<_> = keymaps
+            .chunks(share)
+            .map(|chunk| scope.spawn(|| compile_keymaps(&loadkeys, chunk, &dir)))
+            .collect();
+        let mut left_out = Vec::new();
+        for worker in workers {
+            left_out.extend(worker.join().expect("a keymap worker panicked")?);
+        }
+        Ok(left_out)
+    })?;
+    for line in &left_out {
+        println!("  {line}");
+    }
+    let count = keymaps.len() - left_out.len();
+    if !dir.join("us.bmap").is_file() {
+        bail!(
+            "no US console keymap came out of rootfs {}; the passphrase prompt needs it",
+            rootfs.display()
+        );
+    }
+    if verbose {
         println!("  {count} console keymaps bundled for the passphrase prompt");
     }
     Ok(())
+}
+
+/// Write each keymap of `keymaps` (name, source file) as `dir/<name>.bmap`;
+/// returns a line for each one loadkeys cannot compile.
+fn compile_keymaps(
+    loadkeys: &RootfsProgram,
+    keymaps: &[(&String, &PathBuf)],
+    dir: &Path,
+) -> Result<Vec<String>> {
+    let mut left_out = Vec::new();
+    for (name, file) in keymaps {
+        let output = loadkeys
+            .command()
+            .args(["-q", "-u", "-b"])
+            .arg(file)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .with_context(|| format!("running the rootfs's loadkeys on {}", file.display()))?;
+        if output.status.success() && output.stdout.starts_with(b"bkeymap") {
+            fs::write(dir.join(format!("{name}.bmap")), &output.stdout)
+                .with_context(|| format!("writing the console keymap {name}"))?;
+        } else {
+            left_out.push(format!(
+                "console keymap {name} left out: loadkeys cannot compile {}: {}",
+                file.display(),
+                String::from_utf8_lossy(&output.stderr).trim().replace('\n', "; ")
+            ));
+        }
+    }
+    Ok(left_out)
+}
+
+/// The keymap files below `dir` by name; a name already found stays.
+/// `include` directories hold fragments, not keymaps.
+fn collect_keymaps(dir: &Path, found: &mut BTreeMap<String, PathBuf>) -> Result<()> {
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    let mut entries = fs::read_dir(dir)
+        .and_then(|entries| entries.collect::<std::io::Result<Vec<_>>>())
+        .with_context(|| format!("reading {}", dir.display()))?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if entry.file_type()?.is_dir() {
+            if name != "include" {
+                collect_keymaps(&entry.path(), found)?;
+            }
+        } else if let Some(stem) = name
+            .strip_suffix(".map.gz")
+            .or_else(|| name.strip_suffix(".map"))
+        {
+            found.entry(stem.to_string()).or_insert_with(|| entry.path());
+        }
+    }
+    Ok(())
+}
+
+/// A program of the rootfs run on the build host, with the rootfs's own ELF
+/// interpreter and libraries (glibc or musl).
+struct RootfsProgram {
+    program: PathBuf,
+    /// The interpreter and the library directories; `None` for a static program.
+    loader: Option<(PathBuf, String)>,
+}
+
+impl RootfsProgram {
+    fn find(rootfs: &Path, name: &str) -> Result<Self> {
+        let program = rootfs.join(find_program(rootfs, name)?);
+        let Some(interpreter) = interpreter(&program)? else {
+            return Ok(Self {
+                program,
+                loader: None,
+            });
+        };
+        let mut dirs: Vec<String> = Vec::new();
+        for lib in get_all_dependencies(rootfs, &program, &[])? {
+            let found = find_library(rootfs, &lib, &[]).with_context(|| {
+                format!(
+                    "{name} needs {lib}, which rootfs {} does not have",
+                    rootfs.display()
+                )
+            })?;
+            let dir = found.parent().unwrap_or(rootfs).display().to_string();
+            if !dirs.contains(&dir) {
+                dirs.push(dir);
+            }
+        }
+        let interpreter = resolve_in(rootfs, Path::new(interpreter.trim_start_matches('/')))?;
+        Ok(Self {
+            program,
+            loader: Some((rootfs.join(interpreter), dirs.join(":"))),
+        })
+    }
+
+    fn command(&self) -> std::process::Command {
+        match &self.loader {
+            None => std::process::Command::new(&self.program),
+            Some((loader, dirs)) => {
+                let mut command = std::process::Command::new(loader);
+                command.arg("--library-path").arg(dirs).arg(&self.program);
+                command
+            }
+        }
+    }
 }
 
 /// Check a rendered installed `/init`: it carries the unlock step, and the

@@ -66,7 +66,14 @@ to `/sbin/init`. A failure reboots when the command line has
 (util-linux), `e2fsck` and `cryptsetup` are copied from `--rootfs` with their
 libraries, found through each binary's own ELF interpreter, so the rootfs may
 be glibc or musl. dm-crypt needs no module (it is built into the kernel),
-and no LVM.
+and no LVM. The rootfs's console keymaps are compiled with its own `loadkeys`
+to `/usr/share/recinit/kmaps/<name>.bmap`, for `recinit.keymap=<name>`.
+
+An encrypted root is asked for on the screen (`tty0`) and on every `console=`
+at once; the first right passphrase or recovery key counts, and each console
+has six tries. With a `recinit.keymap=` other than `us`, every other try on the
+screen uses the US layout and says so: the installer asks for the passphrase
+before it asks for the keyboard layout.
 
 ```bash
 recinit build-install \
@@ -184,6 +191,8 @@ into the kernel, so no module is needed for LUKS; no LVM, xfs or btrfs.
 
 Storage drivers (NVMe, SATA, USB, virtio) and ext4/vfat. dm-crypt is built
 into the kernel, so no module is needed for LUKS; no LVM, xfs or btrfs.
+Keyboards that need more than the built-in i8042 and USB HID drivers, for the
+passphrase prompt: I2C-HID, ASUS, ELAN, Lenovo, RMI and Hyper-V.
 
 ## Init Script Templates
 
