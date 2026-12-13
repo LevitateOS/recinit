@@ -142,6 +142,18 @@ pub fn concat_dir(dir: &Path) -> Result<Vec<u8>> {
                 .map(|entry| entry.file_name())
         })
         .collect::<Result<Vec<_>>>()?;
+    // Only blob-shaped names are microcode (family-model-stepping, all
+    // hex): a README riding along in a future package must not be
+    // concatenated into the blobs the kernel loads.
+    names.retain(|name| {
+        name.to_str().is_some_and(|text| {
+            !text.is_empty()
+                && text.bytes().next().is_some_and(|b| b.is_ascii_hexdigit())
+                && text
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() || b == b'-')
+        })
+    });
     names.sort();
     if names.is_empty() {
         bail!("{} holds no microcode blobs", dir.display());
