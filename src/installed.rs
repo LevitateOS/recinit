@@ -17,6 +17,23 @@ pub const LUKS_INIT_MARKER: &str = "# recinit-luks2-v1";
 pub const LUKS_CRYPTSETUP: &str = "usr/sbin/cryptsetup";
 
 // ---------------------------------------------------------------------------
+// The set-user-ID and set-group-ID bits Recipe up to 0.2.0 left out of the
+// files it wrote. The installed init has the root's own Recipe give them back,
+// once per root, before the root is locked. Paths are relative to the root.
+// ---------------------------------------------------------------------------
+
+/// Recipe in an installed root, on both distros.
+pub const RECIPE: &str = "usr/bin/recipe";
+/// The record of the system software Recipe wrote into the root; a root
+/// without it has nothing to look through.
+pub const RECIPE_RECEIPT: &str = "usr/lib/recipe/system.json";
+/// Recipe's mark of a root that was looked through: the init only looks for it.
+pub const RECIPE_MODES_CHECKED: &str = "usr/lib/recipe/modes-checked";
+/// Seconds the repair may take before it is stopped and the boot goes on. It
+/// reads the receipt and the few files that should have such a bit.
+pub const REPAIR_MODES_SECS: u32 = 30;
+
+// ---------------------------------------------------------------------------
 // Settings in /etc on an A/B root. /etc is the computer's settings: one
 // overlay upper on the shared /var, mounted on the root's /etc by the
 // installed init and shared by both roots. The rest of the root stays locked.

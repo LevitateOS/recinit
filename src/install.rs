@@ -96,6 +96,7 @@ pub const INSTALL_INIT_APPLETS: &[&str] = &[
     "umount",
     "sed",
     "loadkmap",
+    "kill",
 ];
 
 pub fn build_install_initramfs(config: &InstallConfig, verbose: bool) -> Result<()> {
@@ -159,6 +160,19 @@ pub fn build_install_initramfs(config: &InstallConfig, verbose: bool) -> Result<
             (
                 "OTHER_FSCK_SECS".to_string(),
                 crate::installed::OTHER_FSCK_SECS.to_string(),
+            ),
+            ("RECIPE".to_string(), crate::installed::RECIPE.to_string()),
+            (
+                "RECIPE_RECEIPT".to_string(),
+                crate::installed::RECIPE_RECEIPT.to_string(),
+            ),
+            (
+                "RECIPE_MODES_CHECKED".to_string(),
+                crate::installed::RECIPE_MODES_CHECKED.to_string(),
+            ),
+            (
+                "REPAIR_MODES_SECS".to_string(),
+                crate::installed::REPAIR_MODES_SECS.to_string(),
             ),
             (
                 "IMMUTABLE_INIT_MARKER".to_string(),

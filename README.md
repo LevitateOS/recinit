@@ -133,6 +133,28 @@ The init treats the root in one of two ways, by the kernel command line:
 - Without it (a mutable install) the one root is mounted with `ro` plus the
   command line's `rootflags=`, and there is no other root.
 
+In both ways, after `e2fsck` and before the root is locked and mounted for the
+boot, the init has the set-user-ID and set-group-ID bits given back that Recipe
+up to 0.2.0 left out of the files it wrote (`sudo`, `su`, `pkexec`):
+
+1. it mounts the root read-only and looks for `usr/bin/recipe`, Recipe's receipt
+   (`usr/lib/recipe/system.json`) and the mark `usr/lib/recipe/modes-checked`.
+   With the mark, or without one of the others, it unmounts the root again: that
+   is all a root costs after its first boot;
+2. otherwise it remounts the root writable and runs the root's own
+   `recipe --system --root / repair-modes` through `chroot`, for at most 30
+   seconds (5 more until it is killed). Recipe leaves the mark;
+3. it syncs and unmounts. Processes left over are killed; a root that still
+   cannot be unmounted is remounted read-only and detached.
+
+A problem here is a message, and the boot goes on; a root without the mark is
+tried again at the next boot. The one exception is a process that cannot be
+killed and holds a file of the root open for writing: then the root cannot be
+mounted read-only, and the boot fails as it does for any root it cannot mount. The
+other root of an A/B pair is not touched: it is looked through when it boots
+itself. A root whose Recipe has no `repair-modes` gets the message at every boot
+and is not changed.
+
 The archive records its kernel release; the boot checks the running release and
 resolves partitions uniquely. `recab init` refuses an initramfs that is not
 this init for boot protocol v4.

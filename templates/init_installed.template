@@ -234,6 +234,60 @@ case "$ROOT_FSTYPE" in
     *) msg "No fsck for $ROOT_FSTYPE; mounting $DEV unchecked." ;;
 esac
 
+# Recipe up to 0.2.0 wrote sudo, su and every other set-user-ID or
+# set-group-ID program into a root without that bit, and such a Recipe also
+# writes the update that brings this initramfs. The root's own Recipe gives the
+# bits back here, once per root: in the system nobody could become root to do
+# it. It leaves a mark ({{RECIPE_MODES_CHECKED}}), and a root with the mark is
+# mounted read-only, looked at and unmounted. The other root of an A/B pair is
+# left alone: it is looked through when it boots. A problem here is a message,
+# never the end of the boot; without the mark the next boot tries again.
+
+# Unmount {{NEWROOT}} again. What a stopped repair may have left running is
+# ended first (this shell is process 1 and the only other process). If it
+# stays in use, it is made read-only and detached, and the mount below gets the
+# same read-only filesystem.
+leave_root() {
+    local tries=0
+    until busybox umount {{NEWROOT}}; do
+        tries=$((tries + 1))
+        if [ "$tries" -gt 3 ]; then
+            msg "WARNING: $DEV stays in use; detaching it read-only"
+            busybox mount -t "$ROOT_FSTYPE" -o "${ROOT_FLAGS:+$ROOT_FLAGS,}remount,ro" "$DEV" {{NEWROOT}} \
+                || msg "WARNING: making $DEV read-only failed"
+            busybox umount -l {{NEWROOT}} || msg "WARNING: detaching $DEV failed"
+            return
+        fi
+        [ "$$" -eq 1 ] && kill -9 -1 2>/dev/null
+        busybox sleep 1
+    done
+}
+
+repair_modes() {
+    local rc
+    # The last ro or rw counts, whatever rootflags= says.
+    if ! busybox mount -t "$ROOT_FSTYPE" -o "${ROOT_FLAGS:+$ROOT_FLAGS,}ro" "$DEV" {{NEWROOT}}; then
+        msg "WARNING: $DEV could not be mounted to look for lost set-user-ID bits"
+        return
+    fi
+    if [ -x {{NEWROOT}}/{{RECIPE}} ] && [ -f {{NEWROOT}}/{{RECIPE_RECEIPT}} ] \
+        && [ ! -e {{NEWROOT}}/{{RECIPE_MODES_CHECKED}} ]; then
+        msg "Looking for set-user-ID and set-group-ID bits an older Recipe lost (once for this root)..."
+        if busybox mount -t "$ROOT_FSTYPE" -o "${ROOT_FLAGS:+$ROOT_FLAGS,}remount,rw" "$DEV" {{NEWROOT}}; then
+            busybox timeout -k 5 {{REPAIR_MODES_SECS}} \
+                busybox chroot {{NEWROOT}} /{{RECIPE}} --system --root / repair-modes < /dev/null
+            rc=$?
+            [ -e {{NEWROOT}}/{{RECIPE_MODES_CHECKED}} ] \
+                || msg "WARNING: this root was not looked through (recipe exit $rc); sudo and su may not work. The next boot tries again."
+            busybox sync
+        else
+            msg "WARNING: $DEV could not be made writable for the repair"
+        fi
+    fi
+    leave_root
+}
+repair_modes
+
 # A read-only block device also keeps the installed init's remount service
 # (or an accidental second mount) from making the booted root writable.
 if [ -n "$IMMUTABLE" ]; then
