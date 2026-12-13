@@ -130,8 +130,10 @@ pub fn require_vendors(vendors: &BTreeSet<String>, what: &str) -> Result<()> {
 }
 
 /// Concatenate every regular file in `dir` in name order: one vendor's blobs
-/// for the early archive. Compressed blobs are refused rather than embedded
-/// unread: the kernel's early loader reads raw microcode.
+/// for the early archive. Only blob-shaped names count; any other file is
+/// skipped. A compressed blob (a blob-shaped name plus `.xz` or `.zst`) is
+/// refused rather than skipped or embedded unread: the kernel's early loader
+/// reads raw microcode.
 #[cfg(feature = "builder")]
 pub fn concat_dir(dir: &Path) -> Result<Vec<u8>> {
     let mut names: Vec<std::ffi::OsString> = std::fs::read_dir(dir)
@@ -145,15 +147,20 @@ pub fn concat_dir(dir: &Path) -> Result<Vec<u8>> {
     // Only blob-shaped names are microcode (family-model-stepping, all
     // hex): a README riding along in a future package must not be
     // concatenated into the blobs the kernel loads.
-    names.retain(|name| {
-        name.to_str().is_some_and(|text| {
-            !text.is_empty()
-                && text.bytes().next().is_some_and(|b| b.is_ascii_hexdigit())
-                && text
-                    .bytes()
-                    .all(|b| b.is_ascii_hexdigit() || b == b'-')
-        })
-    });
+    let blob_shaped = |text: &str| {
+        text.bytes().next().is_some_and(|b| b.is_ascii_hexdigit())
+            && text.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+    };
+    // A compressed blob has a blob-shaped stem: refuse it before the filter
+    // below would skip it unseen.
+    for name in &names {
+        let Some(text) = name.to_str() else { continue };
+        let stem = text.strip_suffix(".xz").or_else(|| text.strip_suffix(".zst"));
+        if stem.is_some_and(blob_shaped) {
+            bail!("{text} is compressed; the early archive carries raw microcode blobs");
+        }
+    }
+    names.retain(|name| name.to_str().is_some_and(blob_shaped));
     names.sort();
     if names.is_empty() {
         bail!("{} holds no microcode blobs", dir.display());
@@ -166,11 +173,6 @@ pub fn concat_dir(dir: &Path) -> Result<Vec<u8>> {
             .is_file()
         {
             bail!("{} is not a regular microcode blob", path.display());
-        }
-        if let Some(name) = name.to_str() {
-            if name.ends_with(".xz") || name.ends_with(".zst") {
-                bail!("{name} is compressed; the early archive carries raw microcode blobs");
-            }
         }
         blobs.extend_from_slice(
             &std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?,
