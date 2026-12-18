@@ -291,6 +291,7 @@ pub fn tailor_initramfs_for_host(
         let mut prefix_members: Vec<([u8; 110], Vec<u8>, Vec<u8>)> = Vec::new();
         let mut found_host = false;
         let mut parse_ok = true;
+        let mut saw_trailer = false;
         let mut scan = cursor;
         while scan.len() >= 110 && scan.starts_with(b"070701") {
             let mut hdr = [0u8; 110];
@@ -315,12 +316,17 @@ pub fn tailor_initramfs_for_host(
                 break;
             }
             let name_bytes = scan[110..110 + namesize].to_vec();
+            if name_bytes.last() != Some(&0) {
+                parse_ok = false;
+                break;
+            }
             let name_str = std::str::from_utf8(&name_bytes[..namesize - 1]).unwrap_or("");
             let trimmed = name_str.strip_prefix("./").unwrap_or(name_str);
             let data_start = 110 + namesize + name_pad;
             let data = scan[data_start..data_start + size].to_vec();
             scan = &scan[total..];
             if trimmed == "TRAILER!!!" {
+                saw_trailer = true;
                 prefix_members.push((hdr, name_bytes, data));
                 break;
             }
@@ -331,7 +337,7 @@ pub fn tailor_initramfs_for_host(
             }
             prefix_members.push((hdr, name_bytes, data));
         }
-        if !parse_ok {
+        if !(parse_ok && saw_trailer) {
             return Ok(false);
         }
         if let (Some(vendor), true) = (host_vendor, found_host) {
@@ -367,6 +373,8 @@ pub fn tailor_initramfs_for_host(
             let mut filtered = Vec::with_capacity(unpacked.len());
             let mut scan = unpacked.as_slice();
             let mut ok = true;
+            let mut saw_trailer = false;
+            let mut dropped_any = false;
             while scan.len() >= 110 && scan.starts_with(b"070701") {
                 let mut hdr = [0u8; 110];
                 hdr.copy_from_slice(&scan[..110]);
@@ -390,6 +398,10 @@ pub fn tailor_initramfs_for_host(
                     break;
                 }
                 let name_bytes = &scan[110..110 + namesize];
+                if name_bytes.last() != Some(&0) {
+                    ok = false;
+                    break;
+                }
                 let name_str =
                     std::str::from_utf8(&name_bytes[..namesize - 1]).unwrap_or("");
                 let trimmed = name_str.strip_prefix("./").unwrap_or(name_str);
@@ -398,16 +410,19 @@ pub fn tailor_initramfs_for_host(
                 scan = &scan[total..];
 
                 let skip_bmap = trimmed
-                    .strip_prefix("etc/keymaps/")
+                    .strip_prefix("usr/share/recinit/kmaps/")
                     .is_some_and(|f| f.ends_with(".bmap") && f != "us.bmap" && f != want_bmap);
-                if !skip_bmap {
+                if skip_bmap {
+                    dropped_any = true;
+                } else {
                     write_raw_cpio_member(&mut filtered, &hdr, name_bytes, data)?;
                 }
                 if trimmed == "TRAILER!!!" {
+                    saw_trailer = true;
                     break;
                 }
             }
-            if ok {
+            if ok && saw_trailer && dropped_any {
                 let mut enc =
                     flate2::write::GzEncoder::new(&mut out, flate2::Compression::new(6));
                 enc.write_all(&filtered)?;
