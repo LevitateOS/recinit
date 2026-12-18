@@ -233,3 +233,212 @@ pub fn early_archive(vendors: &[(&str, Vec<u8>)]) -> Vec<u8> {
     }
     archive
 }
+
+/// Detect the running machine's x86 CPU vendor (`GenuineIntel` or `AuthenticAMD`)
+/// from `/proc/cpuinfo`. Returns `None` on unrecognized or unreadable hosts.
+pub fn host_cpu_vendor() -> Option<&'static str> {
+    let text = std::fs::read_to_string("/proc/cpuinfo").ok()?;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("vendor_id") {
+            let value = rest.split_once(':')?.1.trim();
+            return VENDORS.iter().copied().find(|&v| v == value);
+        }
+    }
+    None
+}
+
+/// Read the system's configured console keymap from `<root>/etc/vconsole.conf`
+/// (`KEYMAP=...`), falling back to `"us"`.
+pub fn configured_keymap(root: &Path) -> String {
+    let conf = root.join("etc/vconsole.conf");
+    if let Ok(text) = std::fs::read_to_string(&conf) {
+        for line in text.lines() {
+            let line = line.trim();
+            if let Some(val) = line.strip_prefix("KEYMAP=") {
+                let cleaned = val.trim().trim_matches('"').trim_matches('\'');
+                if !cleaned.is_empty() {
+                    return cleaned.to_string();
+                }
+            }
+        }
+    }
+    "us".to_string()
+}
+
+/// Tailor an installed `initramfs.img` for this machine by:
+/// 1. Stripping the non-matching CPU vendor's early microcode blob (when
+///    `/proc/cpuinfo` identifies `GenuineIntel` or `AuthenticAMD` and the
+///    prefix carries that vendor), saving ~50% of uncompressed microcode.
+/// 2. Filtering `./etc/keymaps/*.bmap` in the gzipped cpio stream to keep
+///    only `us.bmap` and `<keymap>.bmap` (when `keymap` is `Some`), saving
+///    ~12 MiB of unused console keymaps.
+///
+/// Writes the tailored image to `dst` and returns `Ok(true)` if written, or
+/// `Ok(false)` if `src` had an unexpected layout (caller should copy verbatim).
+pub fn tailor_initramfs_for_host(
+    src: &Path,
+    dst: &Path,
+    keymap: Option<&str>,
+) -> Result<bool> {
+    use std::io::Write;
+    let raw = std::fs::read(src).with_context(|| format!("reading {}", src.display()))?;
+    let host_vendor = host_cpu_vendor();
+    let mut cursor = raw.as_slice();
+    let mut out = Vec::with_capacity(raw.len());
+
+    // 1. Optional uncompressed early-microcode newc cpio prefix.
+    if cursor.starts_with(b"070701") {
+        let mut prefix_members: Vec<([u8; 110], Vec<u8>, Vec<u8>)> = Vec::new();
+        let mut found_host = false;
+        let mut parse_ok = true;
+        let mut scan = cursor;
+        while scan.len() >= 110 && scan.starts_with(b"070701") {
+            let mut hdr = [0u8; 110];
+            hdr.copy_from_slice(&scan[..110]);
+            let hex = |from: usize, to: usize| -> Option<usize> {
+                let s = std::str::from_utf8(&hdr[from..to]).ok()?;
+                usize::from_str_radix(s, 16).ok()
+            };
+            let (Some(size), Some(namesize)) = (hex(54, 62), hex(94, 102)) else {
+                parse_ok = false;
+                break;
+            };
+            let name_pad = (4 - (110 + namesize) % 4) % 4;
+            let data_pad = (4 - (size % 4)) % 4;
+            let total = 110usize
+                .saturating_add(namesize)
+                .saturating_add(name_pad)
+                .saturating_add(size)
+                .saturating_add(data_pad);
+            if namesize == 0 || total > scan.len() {
+                parse_ok = false;
+                break;
+            }
+            let name_bytes = scan[110..110 + namesize].to_vec();
+            let name_str = std::str::from_utf8(&name_bytes[..namesize - 1]).unwrap_or("");
+            let trimmed = name_str.strip_prefix("./").unwrap_or(name_str);
+            let data_start = 110 + namesize + name_pad;
+            let data = scan[data_start..data_start + size].to_vec();
+            scan = &scan[total..];
+            if trimmed == "TRAILER!!!" {
+                prefix_members.push((hdr, name_bytes, data));
+                break;
+            }
+            if let Some(v) = host_vendor {
+                if trimmed == member(v) {
+                    found_host = true;
+                }
+            }
+            prefix_members.push((hdr, name_bytes, data));
+        }
+        if !parse_ok {
+            return Ok(false);
+        }
+        if let (Some(vendor), true) = (host_vendor, found_host) {
+            let want_member = member(vendor);
+            for (hdr, name_bytes, data) in &prefix_members {
+                let name_str =
+                    std::str::from_utf8(&name_bytes[..name_bytes.len().saturating_sub(1)])
+                        .unwrap_or("");
+                let trimmed = name_str.strip_prefix("./").unwrap_or(name_str);
+                let is_other_vendor = VENDORS
+                    .iter()
+                    .any(|v| member(v) == trimmed && trimmed != want_member);
+                if is_other_vendor {
+                    continue;
+                }
+                write_raw_cpio_member(&mut out, hdr, name_bytes, data)?;
+            }
+        } else {
+            let consumed = cursor.len() - scan.len();
+            out.extend_from_slice(&cursor[..consumed]);
+        }
+        cursor = scan;
+    }
+
+    // 2. Trailing gzip-compressed initramfs cpio stream.
+    if let (Some(km), true) = (keymap, cursor.starts_with(&[0x1f, 0x8b])) {
+        let mut dec = flate2::read::GzDecoder::new(cursor);
+        let mut unpacked = Vec::new();
+        if dec.read_to_end(&mut unpacked).is_err() || !unpacked.starts_with(b"070701") {
+            out.extend_from_slice(cursor);
+        } else {
+            let want_bmap = format!("{km}.bmap");
+            let mut filtered = Vec::with_capacity(unpacked.len());
+            let mut scan = unpacked.as_slice();
+            let mut ok = true;
+            while scan.len() >= 110 && scan.starts_with(b"070701") {
+                let mut hdr = [0u8; 110];
+                hdr.copy_from_slice(&scan[..110]);
+                let hex = |from: usize, to: usize| -> Option<usize> {
+                    let s = std::str::from_utf8(&hdr[from..to]).ok()?;
+                    usize::from_str_radix(s, 16).ok()
+                };
+                let (Some(size), Some(namesize)) = (hex(54, 62), hex(94, 102)) else {
+                    ok = false;
+                    break;
+                };
+                let name_pad = (4 - (110 + namesize) % 4) % 4;
+                let data_pad = (4 - (size % 4)) % 4;
+                let total = 110usize
+                    .saturating_add(namesize)
+                    .saturating_add(name_pad)
+                    .saturating_add(size)
+                    .saturating_add(data_pad);
+                if namesize == 0 || total > scan.len() {
+                    ok = false;
+                    break;
+                }
+                let name_bytes = &scan[110..110 + namesize];
+                let name_str =
+                    std::str::from_utf8(&name_bytes[..namesize - 1]).unwrap_or("");
+                let trimmed = name_str.strip_prefix("./").unwrap_or(name_str);
+                let data_start = 110 + namesize + name_pad;
+                let data = &scan[data_start..data_start + size];
+                scan = &scan[total..];
+
+                let skip_bmap = trimmed
+                    .strip_prefix("etc/keymaps/")
+                    .is_some_and(|f| f.ends_with(".bmap") && f != "us.bmap" && f != want_bmap);
+                if !skip_bmap {
+                    write_raw_cpio_member(&mut filtered, &hdr, name_bytes, data)?;
+                }
+                if trimmed == "TRAILER!!!" {
+                    break;
+                }
+            }
+            if ok {
+                let mut enc =
+                    flate2::write::GzEncoder::new(&mut out, flate2::Compression::new(6));
+                enc.write_all(&filtered)?;
+                enc.finish()?;
+            } else {
+                out.extend_from_slice(cursor);
+            }
+        }
+    } else {
+        out.extend_from_slice(cursor);
+    }
+
+    let mut file = std::fs::File::create(dst)
+        .with_context(|| format!("creating tailored initramfs {}", dst.display()))?;
+    file.write_all(&out)?;
+    file.sync_all()?;
+    Ok(true)
+}
+
+fn write_raw_cpio_member(
+    out: &mut Vec<u8>,
+    hdr: &[u8; 110],
+    name_bytes: &[u8],
+    data: &[u8],
+) -> Result<()> {
+    out.extend_from_slice(hdr);
+    out.extend_from_slice(name_bytes);
+    let name_pad = (4 - (110 + name_bytes.len()) % 4) % 4;
+    out.extend_from_slice(&[0u8; 3][..name_pad]);
+    out.extend_from_slice(data);
+    let data_pad = (4 - (data.len() % 4)) % 4;
+    out.extend_from_slice(&[0u8; 3][..data_pad]);
+    Ok(())
+}
