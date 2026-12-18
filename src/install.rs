@@ -15,7 +15,9 @@ use std::path::{Path, PathBuf};
 use crate::busybox::setup_busybox;
 use crate::cpio::build_archive;
 use crate::elf::{copy_preserving, find_library, get_all_dependencies, interpreter, resolve_in};
-use crate::modules::{install_boot_modules, INSTALL_MODULES};
+use crate::modules::{
+    install_split_boot_modules, INSTALL_STORAGE_MODULES, LUKS_KEYBOARD_MODULES,
+};
 use crate::tiny::write_init;
 
 #[derive(Debug, Clone)]
@@ -139,9 +141,10 @@ pub fn build_install_initramfs(config: &InstallConfig, verbose: bool) -> Result<
             );
         }
 
-        let mut vars = install_boot_modules(
+        let mut vars = install_split_boot_modules(
             &config.modules_dir,
-            INSTALL_MODULES,
+            INSTALL_STORAGE_MODULES,
+            LUKS_KEYBOARD_MODULES,
             root,
             MODULES_DIR,
             verbose,

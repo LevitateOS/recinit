@@ -88,6 +88,7 @@ open_luks() {
         main="$con"
         [ "$con" = tty0 ] || consoles="$consoles $con"
     done
+    load_luks_keyboards
     msg "$3 is encrypted; asking for its passphrase on: $consoles"
     read -r PRINTK_SAVED < /proc/sys/kernel/printk
     busybox echo 1 > /proc/sys/kernel/printk
@@ -103,7 +104,7 @@ open_luks() {
             kill -0 "$pid" 2>/dev/null && left=1
         done
         [ -n "$left" ] || break
-        busybox sleep 1
+        busybox sleep 0.05
     done
     # End the consoles that still wait: cryptsetup turns their echo back on.
     for pid in $pids; do
@@ -240,14 +241,24 @@ fi
 
 # Storage drivers and filesystems, dependencies first, stored uncompressed for
 # busybox insmod. A module the kernel already has reports EEXIST.
-for path in {{BOOT_MODULE_PATHS}}; do
-    if ! out="$(busybox insmod "{{MODULES_DIR}}/{{KERNEL_RELEASE}}/$path" 2>&1)"; then
-        case "$out" in
-            *exists*) ;;
-            *) msg "WARNING: loading ${path##*/} failed: $out" ;;
-        esac
-    fi
-done
+load_modules() {
+    local path out
+    for path in "$@"; do
+        if ! out="$(busybox insmod "{{MODULES_DIR}}/{{KERNEL_RELEASE}}/$path" 2>&1)"; then
+            case "$out" in
+                *exists*) ;;
+                *) msg "WARNING: loading ${path##*/} failed: $out" ;;
+            esac
+        fi
+    done
+}
+LUKS_KEYBOARDS_LOADED=""
+load_luks_keyboards() {
+    [ -z "$LUKS_KEYBOARDS_LOADED" ] || return 0
+    LUKS_KEYBOARDS_LOADED=1
+    load_modules {{LUKS_KEYBOARD_MODULE_PATHS}}
+}
+load_modules {{BOOT_MODULE_PATHS}}
 
 # The identity must be unique; a cloned GPT must not redirect a root/state
 # operation onto another disk with the same tag.
@@ -309,7 +320,7 @@ case "$ROOT_FSTYPE" in
     ext2|ext3|ext4)
         # Preen: exit 0 = clean, 1 = errors fixed, 2 = fixed and a reboot is
         # advised (the root is not mounted yet, so continuing is safe).
-        /usr/sbin/e2fsck -p "$DEV"
+        busybox timeout -k 5 60 /usr/sbin/e2fsck -p "$DEV"
         rc=$?
         [ "$rc" -le 3 ] || fail "fsck of $DEV failed (e2fsck exit $rc); the filesystem needs a manual repair"
         ;;
@@ -342,10 +353,11 @@ leave_root() {
             return
         fi
         [ "$$" -eq 1 ] && kill -9 -1 2>/dev/null
-        busybox sleep 1
+        busybox sleep 0.05
     done
 }
 
+ROOT_MOUNTED=""
 repair_modes() {
     local rc
     # The last ro or rw counts, whatever rootflags= says.
@@ -366,8 +378,12 @@ repair_modes() {
         else
             msg "WARNING: $DEV could not be made writable for the repair"
         fi
+        leave_root
+    else
+        # Common path: keep the read-only mount instead of unmounting and
+        # remounting the same ext4 superblock a second time.
+        ROOT_MOUNTED=1
     fi
-    leave_root
 }
 repair_modes
 
@@ -376,8 +392,10 @@ repair_modes
 if [ -n "$IMMUTABLE" ]; then
     busybox blockdev --setro "$DEV" || fail "Locking the booted root device failed"
 fi
-busybox mount -t "$ROOT_FSTYPE" -o "ro${ROOT_FLAGS:+,$ROOT_FLAGS}" "$DEV" {{NEWROOT}} \
-    || fail "Mounting $DEV ($ROOT_FSTYPE) at {{NEWROOT}} failed"
+if [ -z "$ROOT_MOUNTED" ]; then
+    busybox mount -t "$ROOT_FSTYPE" -o "ro${ROOT_FLAGS:+,$ROOT_FLAGS}" "$DEV" {{NEWROOT}} \
+        || fail "Mounting $DEV ($ROOT_FSTYPE) at {{NEWROOT}} failed"
+fi
 
 if [ -n "$IMMUTABLE" ]; then
     # The slot marker belongs to this root, never to shared state: its slot,
@@ -413,7 +431,7 @@ if [ -n "$IMMUTABLE" ]; then
     fi
     [ "$(/usr/sbin/blkid -c /dev/null -o value -s TYPE "$STATE_DEV")" = ext4 ] \
         || fail "The /var partition is not ext4"
-    /usr/sbin/e2fsck -p "$STATE_DEV"
+    busybox timeout -k 5 60 /usr/sbin/e2fsck -p "$STATE_DEV"
     [ "$?" -le 3 ] || fail "The /var partition needs a manual filesystem repair"
     busybox mount -t ext4 -o rw "$STATE_DEV" {{NEWROOT}}/var || fail "Mounting the writable /var failed"
 
