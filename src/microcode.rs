@@ -247,22 +247,33 @@ pub fn host_cpu_vendor() -> Option<&'static str> {
     None
 }
 
-/// Read the system's configured console keymap from `<root>/etc/vconsole.conf`
-/// (`KEYMAP=...`), falling back to `"us"`.
+/// Read the system's configured console keymap: systemd's `KEYMAP=...` in
+/// `<root>/etc/vconsole.conf`, or OpenRC's `keymap="..."` in
+/// `<root>/etc/conf.d/loadkeys`, falling back to `"us"`.
 pub fn configured_keymap(root: &Path) -> String {
-    let conf = root.join("etc/vconsole.conf");
-    if let Ok(text) = std::fs::read_to_string(&conf) {
+    fn value(root: &Path, file: &str, key: &str) -> Option<String> {
+        let text = std::fs::read_to_string(root.join(file)).ok()?;
         for line in text.lines() {
             let line = line.trim();
-            if let Some(val) = line.strip_prefix("KEYMAP=") {
-                let cleaned = val.trim().trim_matches('"').trim_matches('\'');
-                if !cleaned.is_empty() {
-                    return cleaned.to_string();
-                }
+            if line.starts_with('#') {
+                continue;
+            }
+            let Some(rest) = line.strip_prefix(key) else {
+                continue;
+            };
+            let Some(val) = rest.trim_start_matches([' ', '\t']).strip_prefix('=') else {
+                continue;
+            };
+            let cleaned = val.trim().trim_matches('"').trim_matches('\'');
+            if !cleaned.is_empty() {
+                return Some(cleaned.to_string());
             }
         }
+        None
     }
-    "us".to_string()
+    value(root, "etc/vconsole.conf", "KEYMAP")
+        .or_else(|| value(root, "etc/conf.d/loadkeys", "keymap"))
+        .unwrap_or_else(|| "us".to_string())
 }
 
 /// Tailor an installed `initramfs.img` for this machine by:
