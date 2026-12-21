@@ -258,6 +258,25 @@ load_luks_keyboards() {
     LUKS_KEYBOARDS_LOADED=1
     load_modules {{LUKS_KEYBOARD_MODULE_PATHS}}
 }
+# Enforce signed kernel modules and turn off kexec unless the operator
+# explicitly disables signature checks for this boot. A failure is a warning,
+# never the end of the boot.
+case " $(busybox cat /proc/cmdline) " in
+    *" module.sig_enforce=0 "*)
+        msg "Module signature checks are off (module.sig_enforce=0 on the command line)." ;;
+    *)
+        if [ -w /sys/module/module/parameters/sig_enforce ]; then
+            busybox echo 1 > /sys/module/module/parameters/sig_enforce \
+                || msg "WARNING: could not turn on module signature checks: unsigned kernel modules will load."
+        else
+            msg "WARNING: could not turn on module signature checks: unsigned kernel modules will load."
+        fi
+        if [ -w /proc/sys/kernel/kexec_load_disabled ]; then
+            busybox echo 1 > /proc/sys/kernel/kexec_load_disabled \
+                || msg "WARNING: could not turn off kexec: root can start another kernel without a reboot."
+        fi
+        ;;
+esac
 load_modules {{BOOT_MODULE_PATHS}}
 
 # The identity must be unique; a cloned GPT must not redirect a root/state

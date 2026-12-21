@@ -49,6 +49,27 @@ busybox mount -t devtmpfs devtmpfs /dev || msg "ERROR: mounting /dev failed"
 
 msg "{{BOOT_BANNER}}"
 
+# Enforce signed kernel modules and turn off kexec unless the operator
+# explicitly disables signature checks for this boot. A failure is a warning,
+# never the end of the boot.
+CMDLINE=$(busybox cat /proc/cmdline)
+case " $CMDLINE " in
+    *" module.sig_enforce=0 "*)
+        msg "Module signature checks are off (module.sig_enforce=0 on the command line)." ;;
+    *)
+        if [ -w /sys/module/module/parameters/sig_enforce ]; then
+            busybox echo 1 > /sys/module/module/parameters/sig_enforce \
+                || msg "WARNING: could not turn on module signature checks: unsigned kernel modules will load."
+        else
+            msg "WARNING: could not turn on module signature checks: unsigned kernel modules will load."
+        fi
+        if [ -w /proc/sys/kernel/kexec_load_disabled ]; then
+            busybox echo 1 > /proc/sys/kernel/kexec_load_disabled \
+                || msg "WARNING: could not turn off kexec: root can start another kernel without a reboot."
+        fi
+        ;;
+esac
+
 # Load kernel modules for boot, dependencies first. recinit resolved them
 # against this kernel and stored them uncompressed for busybox insmod. A
 # module the kernel already has (built in or loaded) reports EEXIST.
@@ -61,7 +82,6 @@ for path in {{BOOT_MODULE_PATHS}}; do
     fi
 done
 
-CMDLINE=$(busybox cat /proc/cmdline)
 ROOT_LABEL="{{ISO_LABEL}}"
 EMERGENCY=""
 for param in $CMDLINE; do
