@@ -231,6 +231,10 @@ fn settings_template_vars(rootfs: &Path) -> Vec<(String, String)> {
             "SETTINGS_SAVED_PREFIX",
             i::SETTINGS_SAVED_PREFIX.to_string(),
         ),
+        (
+            "SETTINGS_SAVE_POINT_PREFIX",
+            i::SETTINGS_SAVE_POINT_PREFIX.to_string(),
+        ),
         ("BOOTED_BIND", i::BOOTED_BIND.to_string()),
         ("SETTINGS_FILE", i::SETTINGS_FILE.to_string()),
         ("SETTINGS_SHARED", i::SETTINGS_SHARED.to_string()),

@@ -106,9 +106,9 @@ The init treats the root in one of two ways, by the kernel command line:
      overlay;
   2. creates `upper` and `work` in `/var/lib/recab/etc` when missing;
   3. applies `/var/lib/recab/etc/requests` and removes it: first a
-     `restore before-<serial>` (the current upper moves to
-     `set-aside/<boot id>/upper`, the saved one takes its place, the work
-     folder starts empty), then each `reset <path>` (the path is set aside);
+     `restore before-<serial>` or `restore saved-<UTC time>` (the current
+     upper moves to `set-aside/<boot id>/upper`, the saved one takes its
+     place, the work folder starts empty), then each `reset <path>` (the path is set aside);
   4. sets aside the paths that always come from the root (fstab, os-release,
      recab's `90-recab-immutable.conf` drop-ins) and removes the ones generated
      from it (`ld.so.cache`, `mtab`, `.updated`, `udev/hwdb.bin`, the account

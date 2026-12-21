@@ -33,9 +33,10 @@
 #      root there);
 #   2. creates the upper and work folders when missing;
 #   3. applies /{{SETTINGS_DIR}}/{{SETTINGS_REQUESTS}} and removes it: first a
-#      `restore {{SETTINGS_SAVED_PREFIX}}<serial>` (the saved upper is copied
-#      over the current one, which goes to the set-aside folder; the saved
-#      copy stays), then each `reset <path>` (the path goes there);
+#      `restore {{SETTINGS_SAVED_PREFIX}}<serial>` or
+#      `restore {{SETTINGS_SAVE_POINT_PREFIX}}<UTC time>` (the saved upper is
+#      copied over the current one, which goes to the set-aside folder; the
+#      saved copy stays), then each `reset <path>` (the path goes there);
 #   4. sets aside the paths that always come from the root and removes the
 #      ones generated from it (on LevitateOS also the trust store's hash links
 #      in pki/tls/certs). "Set aside" moves a path to
@@ -633,19 +634,21 @@ if [ -n "$IMMUTABLE" ]; then
         [ "$count" -eq 0 ] || msg "Removed $count trust store hash links from /etc/$1 in the stored settings; they come from the root."
     }
 
-    # Copy the saved upper $1 ({{SETTINGS_SAVED_PREFIX}}<serial>) over the
-    # current one, which goes to this boot's set-aside folder as
+    # Copy the saved upper $1 ({{SETTINGS_SAVED_PREFIX}}<serial> or
+    # {{SETTINGS_SAVE_POINT_PREFIX}}<UTC time>, digits after the prefix) over
+    # the current one, which goes to this boot's set-aside folder as
     # "{{SETTINGS_UPPER}}" (or "{{SETTINGS_UPPER}}.1", ... when that name is
     # taken). The saved copy stays, so it can be restored again.
     restore_saved() {
-        local serial saved="$SETTINGS/$1" base="$SETTINGS/{{SETTINGS_SET_ASIDE_DIR}}/$BOOT_ID" away
+        local number saved="$SETTINGS/$1" base="$SETTINGS/{{SETTINGS_SET_ASIDE_DIR}}/$BOOT_ID" away
         case "$1" in
-            {{SETTINGS_SAVED_PREFIX}}*) serial="${1#{{SETTINGS_SAVED_PREFIX}}}" ;;
-            *) serial="" ;;
+            {{SETTINGS_SAVED_PREFIX}}*) number="${1#{{SETTINGS_SAVED_PREFIX}}}" ;;
+            {{SETTINGS_SAVE_POINT_PREFIX}}*) number="${1#{{SETTINGS_SAVE_POINT_PREFIX}}}" ;;
+            *) number="" ;;
         esac
-        case "$serial" in
+        case "$number" in
             ""|*[!0-9]*)
-                msg "WARNING: ignoring the settings request 'restore $1': not {{SETTINGS_SAVED_PREFIX}}<serial>"
+                msg "WARNING: ignoring the settings request 'restore $1': not {{SETTINGS_SAVED_PREFIX}}<serial> or {{SETTINGS_SAVE_POINT_PREFIX}}<UTC time>"
                 return 0
                 ;;
         esac

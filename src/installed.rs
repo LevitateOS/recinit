@@ -44,7 +44,8 @@ pub const REPAIR_MODES_SECS: u32 = 30;
 /// stored upper) and leaves the stored settings untouched.
 pub const SETTINGS_TEMPORARY_OPTION: &str = "recab.settings=temporary";
 /// The settings folder, relative to the root (on the shared /var). It holds
-/// `upper`, `work`, `set-aside/<boot id>/`, `before-<serial>/` and `requests`.
+/// `upper`, `work`, `set-aside/<boot id>/`, `before-<serial>/`, `saved-<UTC time>/`
+/// and `requests`.
 pub const SETTINGS_DIR: &str = "var/lib/recab/etc";
 /// The overlay upper inside [`SETTINGS_DIR`]: what this computer changed in /etc.
 pub const SETTINGS_UPPER: &str = "upper";
@@ -59,10 +60,14 @@ pub const SETTINGS_SET_ASIDE_DIR: &str = "set-aside";
 /// is listed as `upper`.
 pub const SETTINGS_MOVED_LIST: &str = ".recab-moved";
 /// The requests file inside [`SETTINGS_DIR`], applied and removed by the next
-/// boot: lines `reset <etc-relative path>` and `restore before-<serial>`.
+/// boot: lines `reset <etc-relative path>` and `restore <name>`, the name a
+/// `before-<serial>` or a `saved-<UTC time>` folder.
 pub const SETTINGS_REQUESTS: &str = "requests";
 /// The prefix of a saved upper inside [`SETTINGS_DIR`] (`before-<serial>`).
 pub const SETTINGS_SAVED_PREFIX: &str = "before-";
+/// The prefix of a save point of `recab settings save` inside [`SETTINGS_DIR`]
+/// (`saved-<UTC time>`, the time as the digits YYYYMMDDHHMMSS).
+pub const SETTINGS_SAVE_POINT_PREFIX: &str = "saved-";
 /// The booted root bound without anything mounted in it, read-only. recab
 /// reads the root here, never at `/`, where /etc is the overlay.
 pub const BOOTED_BIND: &str = "/run/recab/booted";
