@@ -13,24 +13,6 @@ use std::process::Command;
 /// applet, and return the applets. Existing files win, so tools copied in
 /// earlier (util-linux `mount`, a real `sh`) are not shadowed.
 pub fn setup_busybox(busybox_src: &Path, initramfs_root: &Path) -> Result<Vec<String>> {
-    setup_busybox_inner(busybox_src, initramfs_root, None)
-}
-
-/// Like [`setup_busybox`], but only creates `/bin/<applet>` symlinks for the
-/// applets listed in `only` (while still returning the full `--list` output).
-pub fn setup_busybox_only(
-    busybox_src: &Path,
-    initramfs_root: &Path,
-    only: &[&str],
-) -> Result<Vec<String>> {
-    setup_busybox_inner(busybox_src, initramfs_root, Some(only))
-}
-
-fn setup_busybox_inner(
-    busybox_src: &Path,
-    initramfs_root: &Path,
-    only: Option<&[&str]>,
-) -> Result<Vec<String>> {
     // A bare name would otherwise be looked up on PATH, not taken as a file.
     let busybox_src = &std::path::absolute(busybox_src)?;
     let output = Command::new(busybox_src)
@@ -58,11 +40,6 @@ fn setup_busybox_inner(
     fs::set_permissions(&busybox_dst, fs::Permissions::from_mode(0o755))?;
 
     for applet in &applets {
-        if let Some(allowed) = only {
-            if !allowed.contains(&applet.as_str()) {
-                continue;
-            }
-        }
         let link = bin_dir.join(applet);
         if !link.exists() && fs::symlink_metadata(&link).is_err() {
             std::os::unix::fs::symlink("busybox", &link)

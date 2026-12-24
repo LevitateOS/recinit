@@ -58,6 +58,9 @@ export PATH=/bin
 # Fast path: hand off directly to native static musl PID 1 before parsing
 # fallback shell functions or forking busybox mount.
 if [ -x /usr/sbin/recinit-boot ]; then
+    # A kernel that found no console leaves the three standard files closed.
+    # The program opens /dev/null in their place, so it has to be there.
+    [ -c /dev/null ] || busybox mount -t devtmpfs dev /dev
     export RECINIT_KERNEL_RELEASE="{{KERNEL_RELEASE}}"
     export RECINIT_BOOT_MODULES="{{BOOT_MODULE_PATHS}}"
     export RECINIT_LUKS_KEYBOARDS="{{LUKS_KEYBOARD_MODULE_PATHS}}"

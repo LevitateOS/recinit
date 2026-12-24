@@ -59,7 +59,9 @@ archive, and `test_hook_findings_in` in one read from memory, such as the
 ### Build Install Initramfs
 
 One busybox `/init` (`templates/init_installed.template`) boots both installed
-systems: it loads the storage modules, finds `root=PARTUUID|UUID|LABEL=` (with
+systems. When the rootfs has `recinit-boot` (tools/recboot, a static program),
+`/init` starts it as process 1 and it does all that follows; without it the
+script does the same itself. It loads the storage modules, finds `root=PARTUUID|UUID|LABEL=` (with
 a deadline), runs `e2fsck -p` on ext2/3/4, mounts read-only and `switch_root`s
 to `/sbin/init`. A failure reboots when the command line has
 `rd.emergency=reboot` and opens a shell otherwise. `blkid`
@@ -166,7 +168,14 @@ The archive records its kernel release; the boot checks the running release and
 resolves partitions uniquely. `recab init` refuses an initramfs that is not
 this init for boot protocol v4.
 
-The `inspect` feature (on with the default `builder` feature) validates the entire gzip/newc stream, paths,
+`microcode::tailor_initramfs_for_host` makes the copy recab and recupdate put
+on one computer's EFI partition: without the other processor vendor's
+microcode and the keymaps it does not use, and with zstd in place of gzip. The
+unlock step and its keyboard drivers stay, also on a computer without
+encryption. The image in a release stays gzip: the recab of 1.2 reads only
+that.
+
+The `inspect` feature (on with the default `builder` feature) validates the entire gzip or zstd newc stream, paths,
 duplicates, executable init marker/release and trailer, and reports file hashes
 and ELF architectures.
 

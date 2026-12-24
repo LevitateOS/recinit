@@ -276,70 +276,6 @@ pub fn configured_keymap(root: &Path) -> String {
         .unwrap_or_else(|| "us".to_string())
 }
 
-/// LUKS-only libraries and keyboard module basenames dropped when tailoring
-/// an initramfs for a plain (unencrypted) installation.
-const LUKS_ONLY_LIBS: &[&str] = &[
-    "libcryptsetup.so",
-    "libcrypto.so",
-    "libdevmapper.so",
-    "libjson-c.so",
-    "libpopt.so",
-    "libargon2.so",
-];
-
-const LUKS_ONLY_KMODS: &[&str] = &[
-    "hid-asus.ko",
-    "hid-elan.ko",
-    "hid-lenovo.ko",
-    "hid-rmi.ko",
-    "rmi_core.ko",
-    "i2c-hid.ko",
-    "i2c-hid-acpi.ko",
-    "asus-wmi.ko",
-    "hyperv-keyboard.ko",
-    "sparse-keymap.ko",
-];
-
-fn is_luks_only_entry(trimmed: &str, extra_kmods: &BTreeSet<String>) -> bool {
-    if trimmed == "usr/sbin/cryptsetup" {
-        return true;
-    }
-    let base = trimmed.rsplit('/').next().unwrap_or(trimmed);
-    if (trimmed.starts_with("usr/lib") || trimmed.starts_with("lib"))
-        && LUKS_ONLY_LIBS.iter().any(|p| base.starts_with(p))
-    {
-        return true;
-    }
-    if trimmed.starts_with("usr/lib/modules/")
-        && (LUKS_ONLY_KMODS.contains(&base) || extra_kmods.contains(base))
-    {
-        return true;
-    }
-    false
-}
-
-fn parse_luks_kmods_from_init(init_bytes: &[u8]) -> BTreeSet<String> {
-    let mut set = BTreeSet::new();
-    let Ok(text) = std::str::from_utf8(init_bytes) else {
-        return set;
-    };
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if let Some(words) = trimmed
-            .strip_prefix("export RECINIT_LUKS_KEYBOARDS=\"")
-            .and_then(|s| s.strip_suffix('"'))
-        {
-            for word in words.split_whitespace() {
-                if word.ends_with(".ko") {
-                    let base = word.rsplit('/').next().unwrap_or(word);
-                    set.insert(base.to_string());
-                }
-            }
-        }
-    }
-    set
-}
-
 fn read_exact_or_eof<R: Read>(r: &mut R, buf: &mut [u8]) -> Result<bool> {
     let mut off = 0;
     while off < buf.len() {
@@ -371,13 +307,13 @@ fn skip_bytes<R: Read>(r: &mut R, mut n: usize) -> Result<()> {
 ///    `/proc/cpuinfo` identifies `GenuineIntel` or `AuthenticAMD` and the
 ///    prefix carries that vendor).
 /// 2. Filtering `usr/share/recinit/kmaps/*.bmap` in the compressed cpio stream
-///    to keep only `us.bmap` and `<keymap>.bmap` (or dropping all `.bmap` files
-///    when `!encrypted`).
-/// 3. When `encrypted` is `false`, dropping LUKS-only `cryptsetup`, its
-///    dedicated shared libraries, and the lazy LUKS keyboard modules (both
-///    the fallback list and any `.ko` parsed from `/init`).
-/// 4. Re-compressing the ESP stream with ZSTD level 3 for fast kernel
+///    to keep only `us.bmap` and `<keymap>.bmap`.
+/// 3. Re-compressing the ESP stream with ZSTD level 3 for fast kernel
 ///    decompression at boot.
+///
+/// The unlock step stays on every machine, also one without encryption: the
+/// disk may be encrypted later, and its keyboard drivers serve the emergency
+/// shell too.
 ///
 /// Accepts either gzip (`1f 8b`) or zstd (`28 b5 2f fd`) trailing streams.
 /// Writes the tailored image to `dst` and returns `Ok(true)` if written, or
@@ -386,7 +322,6 @@ pub fn tailor_initramfs_for_host(
     src: &Path,
     dst: &Path,
     keymap: Option<&str>,
-    encrypted: bool,
 ) -> Result<bool> {
     use std::io::{BufReader, BufWriter, Seek, SeekFrom, Write};
     let mut in_file =
@@ -516,7 +451,6 @@ pub fn tailor_initramfs_for_host(
             std::io::copy(&mut f, &mut out_file)?;
         } else {
             let want_bmap = keymap.map(|km| format!("{km}.bmap"));
-            let mut extra_kmods = BTreeSet::new();
             let mut enc = zstd::stream::write::Encoder::new(&mut out_file, 3)?;
             let mut pending_hdr = Some(first_hdr);
             let mut ok = true;
@@ -568,19 +502,11 @@ pub fn tailor_initramfs_for_host(
                     .strip_prefix("usr/share/recinit/kmaps/")
                     .is_some_and(|f| {
                         f.ends_with(".bmap")
-                            && (!encrypted
-                                || want_bmap
-                                    .as_deref()
-                                    .is_some_and(|want| f != "us.bmap" && f != want))
+                            && want_bmap
+                                .as_deref()
+                                .is_some_and(|want| f != "us.bmap" && f != want)
                     });
-                let skip_luks = !encrypted && is_luks_only_entry(trimmed, &extra_kmods);
-
-                if !encrypted && trimmed == "init" && size <= 1024 * 1024 {
-                    let mut init_bytes = vec![0u8; size];
-                    dec.read_exact(&mut init_bytes)?;
-                    extra_kmods = parse_luks_kmods_from_init(&init_bytes);
-                    write_raw_cpio_member(&mut enc, &hdr, &name_bytes, &init_bytes)?;
-                } else if !skip_bmap && !skip_luks {
+                if !skip_bmap {
                     write_raw_cpio_stream(&mut enc, &hdr, &name_bytes, &mut dec, size)?;
                 } else {
                     skip_bytes(&mut dec, size)?;
@@ -594,7 +520,9 @@ pub fn tailor_initramfs_for_host(
                     break;
                 }
             }
-            if ok && saw_trailer {
+            // To the end: only there the checksum of the source is compared.
+            let whole = std::io::copy(&mut dec, &mut std::io::sink()).is_ok();
+            if ok && saw_trailer && whole {
                 enc.finish()?;
             } else {
                 drop(enc);
@@ -630,26 +558,6 @@ fn write_raw_cpio_stream<W: std::io::Write, R: Read>(
         std::io::copy(&mut take, out)?;
     }
     let data_pad = (4 - (size % 4)) % 4;
-    if data_pad > 0 {
-        out.write_all(&[0u8; 3][..data_pad])?;
-    }
-    Ok(())
-}
-
-fn write_raw_cpio_member<W: std::io::Write>(
-    out: &mut W,
-    hdr: &[u8; 110],
-    name_bytes: &[u8],
-    data: &[u8],
-) -> Result<()> {
-    out.write_all(hdr)?;
-    out.write_all(name_bytes)?;
-    let name_pad = (4 - (110 + name_bytes.len()) % 4) % 4;
-    if name_pad > 0 {
-        out.write_all(&[0u8; 3][..name_pad])?;
-    }
-    out.write_all(data)?;
-    let data_pad = (4 - (data.len() % 4)) % 4;
     if data_pad > 0 {
         out.write_all(&[0u8; 3][..data_pad])?;
     }

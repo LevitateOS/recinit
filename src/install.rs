@@ -12,7 +12,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use crate::busybox::setup_busybox_only;
+use crate::busybox::setup_busybox;
 use crate::cpio::{build_archive, CompressionKind};
 use crate::elf::{copy_preserving, find_library, get_all_dependencies, interpreter, resolve_in};
 use crate::modules::{
@@ -133,7 +133,7 @@ pub fn build_install_initramfs(config: &InstallConfig, verbose: bool) -> Result<
         }
         install_keymaps(&config.rootfs, root, verbose)?;
         // Last, so busybox only fills in what the rootfs tools do not provide.
-        let applets = setup_busybox_only(&config.busybox_path, root, INSTALL_INIT_APPLETS)?;
+        let applets = setup_busybox(&config.busybox_path, root)?;
         let missing: Vec<&str> = INSTALL_INIT_APPLETS
             .iter()
             .copied()
