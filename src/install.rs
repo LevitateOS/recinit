@@ -12,8 +12,8 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use crate::busybox::setup_busybox;
-use crate::cpio::build_archive;
+use crate::busybox::setup_busybox_only;
+use crate::cpio::{build_archive, CompressionKind};
 use crate::elf::{copy_preserving, find_library, get_all_dependencies, interpreter, resolve_in};
 use crate::modules::{
     install_split_boot_modules, INSTALL_STORAGE_MODULES, LUKS_KEYBOARD_MODULES,
@@ -112,7 +112,9 @@ pub fn build_install_initramfs(config: &InstallConfig, verbose: bool) -> Result<
         bail!("rootfs directory not found at {}", config.rootfs.display());
     }
 
-    build_archive(&config.output, config.gzip_level, |root| {
+    // Keep boot.tar.zst's installed initramfs gzip-compressed for N->N+1 compat;
+    // cap level at 6 for fast builds with virtually identical size.
+    build_archive(&config.output, CompressionKind::Gzip(config.gzip_level.min(6)), |root| {
         for dir in INSTALL_DIRS {
             fs::create_dir_all(root.join(dir))?;
         }
@@ -131,7 +133,7 @@ pub fn build_install_initramfs(config: &InstallConfig, verbose: bool) -> Result<
         }
         install_keymaps(&config.rootfs, root, verbose)?;
         // Last, so busybox only fills in what the rootfs tools do not provide.
-        let applets = setup_busybox(&config.busybox_path, root)?;
+        let applets = setup_busybox_only(&config.busybox_path, root, INSTALL_INIT_APPLETS)?;
         let missing: Vec<&str> = INSTALL_INIT_APPLETS
             .iter()
             .copied()

@@ -313,20 +313,46 @@ fn plain_name(file: &str) -> String {
 }
 
 fn decompress_to(src: &Path, dst: &Path) -> Result<()> {
-    let tool = match src.extension().and_then(|e| e.to_str()) {
-        Some("xz") => "xz",
-        Some("gz") => "gzip",
-        Some("zst") => "zstd",
+    let ext = src.extension().and_then(|e| e.to_str());
+    match ext {
+        Some("zst") => {
+            let input = std::io::BufReader::new(
+                fs::File::open(src).with_context(|| format!("opening {}", src.display()))?,
+            );
+            let mut output = std::io::BufWriter::new(
+                fs::File::create(dst).with_context(|| format!("creating {}", dst.display()))?,
+            );
+            zstd::stream::copy_decode(input, &mut output)
+                .with_context(|| format!("decompressing {}", src.display()))?;
+            use std::io::Write;
+            output.flush()?;
+            return Ok(());
+        }
+        Some("gz") => {
+            let input = std::io::BufReader::new(
+                fs::File::open(src).with_context(|| format!("opening {}", src.display()))?,
+            );
+            let mut decoder = flate2::bufread::GzDecoder::new(input);
+            let mut output = std::io::BufWriter::new(
+                fs::File::create(dst).with_context(|| format!("creating {}", dst.display()))?,
+            );
+            std::io::copy(&mut decoder, &mut output)
+                .with_context(|| format!("decompressing {}", src.display()))?;
+            use std::io::Write;
+            output.flush()?;
+            return Ok(());
+        }
+        Some("xz") => {}
         other => bail!("unknown module compression {other:?} for {}", src.display()),
-    };
-    let output = Command::new(tool)
+    }
+    let output = Command::new("xz")
         .args(["-dc"])
         .arg(src)
         .output()
-        .with_context(|| format!("running {tool} to decompress {}", src.display()))?;
+        .with_context(|| format!("running xz to decompress {}", src.display()))?;
     if !output.status.success() {
         bail!(
-            "{tool} failed on {}: {}",
+            "xz failed on {}: {}",
             src.display(),
             String::from_utf8_lossy(&output.stderr).trim()
         );

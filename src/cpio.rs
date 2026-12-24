@@ -1,10 +1,10 @@
-//! Gzip-compressed newc cpio archives for initramfs images.
+//! Compressed newc cpio archives for initramfs images.
 
 use anyhow::{bail, Context, Result};
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, BufWriter, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use walkdir::WalkDir;
@@ -12,14 +12,21 @@ use walkdir::WalkDir;
 /// newc header magic.
 const CPIO_HEADER_MAGIC: &str = "070701";
 
+/// Stream compression used for the cpio payload after any uncompressed microcode prefix.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum CompressionKind {
+    Gzip(u32),
+    Zstd(i32),
+}
+
 /// Build an initramfs at `output`: `fill` populates a private scratch tree
 /// (removed whatever happens), which is archived to a temporary file next to
 /// `output` and renamed into place only once it is complete. `prefix` is
-/// written raw in front of the gzip stream: the early-microcode archive, or
+/// written raw in front of the compressed stream: the early-microcode archive, or
 /// empty for an image without microcode.
 pub(crate) fn build_archive(
     output: &Path,
-    gzip_level: u32,
+    compression: CompressionKind,
     fill: impl FnOnce(&Path) -> Result<()>,
     prefix: &[u8],
 ) -> Result<()> {
@@ -39,13 +46,14 @@ pub(crate) fn build_archive(
         .prefix(".initramfs-")
         .tempfile_in(dir)?;
     {
-        let mut file = File::options()
+        let file = File::options()
             .write(true)
             .open(archive.path())
             .with_context(|| format!("writing {}", archive.path().display()))?;
-        use std::io::Write;
-        file.write_all(prefix)?;
-        build_cpio(scratch.path(), &mut file, gzip_level)?;
+        let mut out = BufWriter::with_capacity(256 * 1024, file);
+        out.write_all(prefix)?;
+        build_cpio(scratch.path(), &mut out, compression)?;
+        out.flush().context("flushing initramfs archive")?;
     }
     // A temporary file is private; the initramfs is an ordinary readable file.
     fs::set_permissions(archive.path(), fs::Permissions::from_mode(0o644))?;
@@ -55,11 +63,33 @@ pub(crate) fn build_archive(
     Ok(())
 }
 
-/// Write `root` as a gzip-compressed newc cpio archive appended to `file`.
-fn build_cpio(root: &Path, file: &mut File, gzip_level: u32) -> Result<()> {
-    let encoder = GzEncoder::new(file, Compression::new(gzip_level));
-    let mut writer = CpioWriter::new(encoder);
+/// Write `root` as a compressed newc cpio archive appended to `out`.
+fn build_cpio<W: Write>(root: &Path, out: &mut W, compression: CompressionKind) -> Result<()> {
+    match compression {
+        CompressionKind::Gzip(level) => {
+            let encoder = GzEncoder::new(out, Compression::new(level));
+            let mut writer = CpioWriter::new(encoder);
+            write_tree(&mut writer, root)?;
+            writer
+                .finish()?
+                .finish()
+                .context("finishing the gzip initramfs archive")?;
+        }
+        CompressionKind::Zstd(level) => {
+            let encoder = zstd::stream::write::Encoder::new(out, level)
+                .context("initializing zstd initramfs encoder")?;
+            let mut writer = CpioWriter::new(encoder);
+            write_tree(&mut writer, root)?;
+            writer
+                .finish()?
+                .finish()
+                .context("finishing the zstd initramfs archive")?;
+        }
+    }
+    Ok(())
+}
 
+fn write_tree<W: Write>(writer: &mut CpioWriter<W>, root: &Path) -> Result<()> {
     // Sorted, so the same tree always gives the same archive.
     for entry in WalkDir::new(root).follow_links(false).sort_by_file_name() {
         let entry = entry?;
@@ -77,11 +107,6 @@ fn build_cpio(root: &Path, file: &mut File, gzip_level: u32) -> Result<()> {
 
         writer.add_entry(path, &name)?;
     }
-
-    writer
-        .finish()?
-        .finish()
-        .context("finishing the initramfs archive")?;
     Ok(())
 }
 

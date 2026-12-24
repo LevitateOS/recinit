@@ -210,7 +210,6 @@ pub(crate) fn open_compressed<'a, R: std::io::BufRead + 'a>(
 /// trailers and truncated streams must not hide a different executable /init.
 #[cfg(feature = "inspect")]
 pub fn inspect_installed(path: &std::path::Path) -> std::io::Result<InstalledArchive> {
-    use sha2::{Digest, Sha256};
     use std::collections::{BTreeMap, BTreeSet};
     use std::io::{self, BufReader, Read, Seek};
     let invalid = || {
@@ -316,7 +315,6 @@ pub fn inspect_installed(path: &std::path::Path) -> std::io::Result<InstalledArc
         {
             return Err(invalid());
         }
-        let mut hash = Sha256::new();
         let mut left = size;
         let mut prefix = Vec::new();
         let mut init = Vec::new();
@@ -324,7 +322,6 @@ pub fn inspect_installed(path: &std::path::Path) -> std::io::Result<InstalledArc
         while left > 0 {
             let n = (left as usize).min(buffer.len());
             archive.read_exact(&mut buffer[..n])?;
-            hash.update(&buffer[..n]);
             if prefix.len() < 64 {
                 prefix.extend_from_slice(&buffer[..n.min(64 - prefix.len())]);
             }
@@ -343,7 +340,8 @@ pub fn inspect_installed(path: &std::path::Path) -> std::io::Result<InstalledArc
             machines.insert(u16::from_le_bytes([prefix[18], prefix[19]]));
         }
         if mode & 0o170000 == 0o100000 {
-            files.insert(name.clone(), format!("{:x}", hash.finalize()));
+            // Callers only test membership (contains_key), never per-file digests.
+            files.insert(name.clone(), String::new());
         }
         if name == "init" {
             if mode & 0o170000 != 0o100000 || mode & 0o111 == 0 {

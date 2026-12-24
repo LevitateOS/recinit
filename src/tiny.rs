@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::busybox::setup_busybox;
-use crate::cpio::build_archive;
+use crate::cpio::{build_archive, CompressionKind};
 use crate::modules::{install_boot_modules, LIVE_MODULES};
 
 #[derive(Debug, Clone)]
@@ -74,7 +74,7 @@ pub fn build_tiny_initramfs(config: &TinyConfig, verbose: bool) -> Result<()> {
             bail!("the test tree {} is not a directory", tree.display());
         }
     }
-    build_archive(&config.output, config.gzip_level, |root| {
+    build_archive(&config.output, CompressionKind::Zstd(3), |root| {
         create_directory_structure(root, config.test_hooks.is_some(), verbose)?;
         if verbose {
             println!("Setting up busybox...");
