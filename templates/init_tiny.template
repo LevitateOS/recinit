@@ -99,13 +99,13 @@ waited=0
 while :; do
     BOOT_DEV="$(busybox findfs "LABEL=$ROOT_LABEL" 2>/dev/null)"
     [ -n "$BOOT_DEV" ] && break
-    if [ "$waited" -ge {{MEDIA_DEADLINE_SECS}} ]; then
+    if [ "$waited" -ge $(( {{MEDIA_DEADLINE_SECS}} * 20 )) ]; then
         msg "No device has the label '$ROOT_LABEL' after {{MEDIA_DEADLINE_SECS}}s."
         msg "Kernel cmdline: $CMDLINE"
         msg "Block devices: $(busybox blkid | busybox tr '\n' ';')"
         emergency_shell "Boot medium not found"
     fi
-    busybox sleep 1
+    busybox sleep 0.05
     waited=$((waited + 1))
 done
 if ! busybox mount -o ro "$BOOT_DEV" {{MEDIA_MOUNT}}; then

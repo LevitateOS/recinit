@@ -183,9 +183,29 @@ pub struct InstalledArchive {
     pub init_text: String,
 }
 
+/// Decode a gzip (`1f 8b`) or zstd (`28 b5 2f fd`) stream after an optional
+/// uncompressed early-microcode prefix.
+#[cfg(feature = "inspect")]
+pub(crate) fn open_compressed<'a, R: std::io::BufRead + 'a>(
+    mut source: R,
+) -> std::io::Result<Box<dyn std::io::Read + 'a>> {
+    let head = source.fill_buf()?;
+    if head.len() >= 4 && head[..4] == [0x28, 0xb5, 0x2f, 0xfd] {
+        let dec = zstd::stream::read::Decoder::with_buffer(source)?;
+        Ok(Box::new(dec))
+    } else if head.len() >= 2 && head[..2] == [0x1f, 0x8b] {
+        Ok(Box::new(flate2::bufread::GzDecoder::new(source)))
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "unsupported initramfs compression (expected gzip or zstd)",
+        ))
+    }
+}
+
 /// Parse the whole installed initramfs. It may start with one uncompressed
 /// early-microcode archive (see `microcode`), which is skipped after checking
-/// it holds nothing but the vendor blobs; the gzip/newc archive follows.
+/// it holds nothing but the vendor blobs; the gzip or zstd newc archive follows.
 /// Duplicate entries, unsafe paths, malformed
 /// trailers and truncated streams must not hide a different executable /init.
 #[cfg(feature = "inspect")]
@@ -209,7 +229,8 @@ pub fn inspect_installed(path: &std::path::Path) -> std::io::Result<InstalledArc
         file.rewind().map_err(|_| invalid())?;
         BTreeSet::new()
     };
-    let mut archive = flate2::bufread::GzDecoder::new(BufReader::new(file));
+    let mut buf_reader = BufReader::new(file);
+    let mut archive = open_compressed(&mut buf_reader).map_err(|_| invalid())?;
     let mut names = BTreeSet::new();
     let mut files = BTreeMap::new();
     let mut machines = BTreeSet::new();
@@ -261,7 +282,8 @@ pub fn inspect_installed(path: &std::path::Path) -> std::io::Result<InstalledArc
                     return Err(invalid());
                 }
             }
-            if archive.into_inner().read(&mut [0u8; 1])? != 0 {
+            drop(archive);
+            if buf_reader.read(&mut [0u8; 1])? != 0 {
                 return Err(invalid());
             }
             return Ok(InstalledArchive {

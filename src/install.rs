@@ -125,6 +125,10 @@ pub fn build_install_initramfs(config: &InstallConfig, verbose: bool) -> Result<
         for tool in ROOTFS_TOOLS {
             install_tool(&config.rootfs, tool, root)?;
         }
+        // Static musl fast boot binary (replaces busybox shell /init when present).
+        if find_program(&config.rootfs, "recinit-boot").is_ok() {
+            install_tool(&config.rootfs, "recinit-boot", root)?;
+        }
         install_keymaps(&config.rootfs, root, verbose)?;
         // Last, so busybox only fills in what the rootfs tools do not provide.
         let applets = setup_busybox(&config.busybox_path, root)?;

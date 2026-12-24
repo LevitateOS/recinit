@@ -276,20 +276,66 @@ pub fn configured_keymap(root: &Path) -> String {
         .unwrap_or_else(|| "us".to_string())
 }
 
+/// LUKS-only libraries and keyboard module basenames dropped when tailoring
+/// an initramfs for a plain (unencrypted) installation.
+const LUKS_ONLY_LIBS: &[&str] = &[
+    "libcryptsetup.so",
+    "libcrypto.so",
+    "libdevmapper.so",
+    "libjson-c.so",
+    "libpopt.so",
+    "libargon2.so",
+];
+
+const LUKS_ONLY_KMODS: &[&str] = &[
+    "hid-asus.ko",
+    "hid-elan.ko",
+    "hid-lenovo.ko",
+    "hid-rmi.ko",
+    "rmi_core.ko",
+    "i2c-hid.ko",
+    "i2c-hid-acpi.ko",
+    "asus-wmi.ko",
+    "hyperv-keyboard.ko",
+    "sparse-keymap.ko",
+];
+
+fn is_luks_only_entry(trimmed: &str) -> bool {
+    if trimmed == "usr/sbin/cryptsetup" {
+        return true;
+    }
+    let base = trimmed.rsplit('/').next().unwrap_or(trimmed);
+    if (trimmed.starts_with("usr/lib") || trimmed.starts_with("lib"))
+        && LUKS_ONLY_LIBS.iter().any(|p| base.starts_with(p))
+    {
+        return true;
+    }
+    if trimmed.starts_with("usr/lib/modules/") && LUKS_ONLY_KMODS.contains(&base) {
+        return true;
+    }
+    false
+}
+
 /// Tailor an installed `initramfs.img` for this machine by:
 /// 1. Stripping the non-matching CPU vendor's early microcode blob (when
 ///    `/proc/cpuinfo` identifies `GenuineIntel` or `AuthenticAMD` and the
 ///    prefix carries that vendor), saving ~50% of uncompressed microcode.
-/// 2. Filtering `./etc/keymaps/*.bmap` in the gzipped cpio stream to keep
-///    only `us.bmap` and `<keymap>.bmap` (when `keymap` is `Some`), saving
-///    ~12 MiB of unused console keymaps.
+/// 2. Filtering `usr/share/recinit/kmaps/*.bmap` in the compressed cpio stream
+///    to keep only `us.bmap` and `<keymap>.bmap` (when `keymap` is `Some`),
+///    saving ~12 MiB of unused console keymaps.
+/// 3. When `encrypted` is `false`, dropping LUKS-only `cryptsetup`, its
+///    dedicated shared libraries, and the lazy LUKS keyboard modules.
+/// 4. Re-compressing the ESP stream with ZSTD level 3 for fast kernel
+///    decompression at boot.
 ///
+/// Accepts either gzip (`1f 8b`) or zstd (`28 b5 2f fd`) trailing streams.
 /// Writes the tailored image to `dst` and returns `Ok(true)` if written, or
 /// `Ok(false)` if `src` had an unexpected layout (caller should copy verbatim).
 pub fn tailor_initramfs_for_host(
     src: &Path,
     dst: &Path,
     keymap: Option<&str>,
+    encrypted: bool,
 ) -> Result<bool> {
     use std::io::Write;
     let raw = std::fs::read(src).with_context(|| format!("reading {}", src.display()))?;
@@ -373,19 +419,28 @@ pub fn tailor_initramfs_for_host(
         cursor = scan;
     }
 
-    // 2. Trailing gzip-compressed initramfs cpio stream.
-    if let (Some(km), true) = (keymap, cursor.starts_with(&[0x1f, 0x8b])) {
-        let mut dec = flate2::read::GzDecoder::new(cursor);
+    // 2. Trailing gzip- or zstd-compressed initramfs cpio stream.
+    let is_gzip = cursor.starts_with(&[0x1f, 0x8b]);
+    let is_zstd = cursor.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]);
+    if is_gzip || is_zstd {
         let mut unpacked = Vec::new();
-        if dec.read_to_end(&mut unpacked).is_err() || !unpacked.starts_with(b"070701") {
+        let decoded_ok = if is_zstd {
+            zstd::stream::read::Decoder::new(cursor)
+                .and_then(|mut dec| dec.read_to_end(&mut unpacked))
+                .is_ok()
+        } else {
+            flate2::read::GzDecoder::new(cursor)
+                .read_to_end(&mut unpacked)
+                .is_ok()
+        };
+        if !decoded_ok || !unpacked.starts_with(b"070701") {
             out.extend_from_slice(cursor);
         } else {
-            let want_bmap = format!("{km}.bmap");
+            let want_bmap = keymap.map(|km| format!("{km}.bmap"));
             let mut filtered = Vec::with_capacity(unpacked.len());
             let mut scan = unpacked.as_slice();
             let mut ok = true;
             let mut saw_trailer = false;
-            let mut dropped_any = false;
             while scan.len() >= 110 && scan.starts_with(b"070701") {
                 let mut hdr = [0u8; 110];
                 hdr.copy_from_slice(&scan[..110]);
@@ -420,12 +475,13 @@ pub fn tailor_initramfs_for_host(
                 let data = &scan[data_start..data_start + size];
                 scan = &scan[total..];
 
-                let skip_bmap = trimmed
-                    .strip_prefix("usr/share/recinit/kmaps/")
-                    .is_some_and(|f| f.ends_with(".bmap") && f != "us.bmap" && f != want_bmap);
-                if skip_bmap {
-                    dropped_any = true;
-                } else {
+                let skip_bmap = want_bmap.as_deref().is_some_and(|want| {
+                    trimmed
+                        .strip_prefix("usr/share/recinit/kmaps/")
+                        .is_some_and(|f| f.ends_with(".bmap") && f != "us.bmap" && f != want)
+                });
+                let skip_luks = !encrypted && is_luks_only_entry(trimmed);
+                if !skip_bmap && !skip_luks {
                     write_raw_cpio_member(&mut filtered, &hdr, name_bytes, data)?;
                 }
                 if trimmed == "TRAILER!!!" {
@@ -433,9 +489,8 @@ pub fn tailor_initramfs_for_host(
                     break;
                 }
             }
-            if ok && saw_trailer && dropped_any {
-                let mut enc =
-                    flate2::write::GzEncoder::new(&mut out, flate2::Compression::new(6));
+            if ok && saw_trailer {
+                let mut enc = zstd::stream::write::Encoder::new(&mut out, 3)?;
                 enc.write_all(&filtered)?;
                 enc.finish()?;
             } else {

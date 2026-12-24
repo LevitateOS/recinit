@@ -271,7 +271,8 @@ pub fn test_hook_findings_in(what: &str, mut source: impl std::io::BufRead) -> s
         crate::microcode::parse_prefix(&mut source)
             .map_err(|err| invalid(&format!("{err:#}")))?;
     }
-    let mut archive = flate2::bufread::GzDecoder::new(source);
+    let mut archive = crate::installed::open_compressed(source)
+        .map_err(|err| invalid(&format!("{err:#}")))?;
     let tree = TEST_HOOKS_DIR.trim_start_matches('/');
     let label = BOOT_INJECTION_ISO_LABEL.as_bytes();
     let mut findings = Vec::new();
