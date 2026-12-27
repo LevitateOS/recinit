@@ -35,10 +35,7 @@ pub struct TinyConfig {
     /// The line the init prints first.
     pub boot_banner: String,
 
-    /// Gzip compression level (1-9)
-    pub gzip_level: u32,
-
-    /// The early-microcode archive, written uncompressed in front of the gzip
+    /// The early-microcode archive, written uncompressed in front of the zstd
     /// stream so the kernel loads it first. None for an image without
     /// microcode (the builder passes the bytes it assembled from the
     /// variant's microcode packages).

@@ -99,13 +99,6 @@ pub const ROOTFS_SEARCH_PATHS: &[&str] = &[
     concat!(live_media_dir!(), "/", rootfs_iso_path!()),
 ];
 
-/// Left from the appended-partition layout, which no build makes any more:
-/// the live init reads payload files only. The builder still writes the role
-/// file into payload images; these go once it stops importing them.
-pub const PAYLOAD_ROLE_FILE: &str = ".live-payload-role";
-pub const ROLE_ROOTFS: &str = "rootfs";
-pub const ROLE_OVERLAY: &str = "overlay";
-
 /// Created in the live root so services can tell a live boot.
 pub const BOOT_MARKER: &str = "/live-boot-marker";
 
@@ -126,8 +119,6 @@ pub const LIVE_LOWERDIR: &str = concat!(live_overlay_mount!(), ":", rootfs_mount
 pub const OVERLAY_DIR: &str = "/overlay";
 /// Where the live root is assembled before switch_root.
 pub const NEWROOT: &str = "/newroot";
-/// Where the init mounts a candidate payload to read its role file.
-pub const PROBE_MOUNT: &str = "/probe";
 /// The program the init hands over to.
 pub const SWITCH_ROOT_INIT: &str = "/sbin/init";
 /// Seconds the init waits for the boot medium to appear.
@@ -147,15 +138,15 @@ pub const INIT_DIRS: &[&str] = &[
     "live-overlay",
     "overlay",
     "newroot",
-    "probe",
 ];
 
 // ---------------------------------------------------------------------------
 // Kernel command-line words
 // ---------------------------------------------------------------------------
 
-/// Open a shell on the live init's console before the rootfs is mounted.
-pub const CMDLINE_EMERGENCY: &str = "emergency";
+/// Open a shell on the live init's console before the rootfs is mounted. A
+/// word of recinit's own: the live system's init reads the same command line.
+pub const CMDLINE_EMERGENCY: &str = "recinit.shell";
 /// An installed initramfs reboots instead of opening an emergency shell (the
 /// name dracut uses), when the command line has it.
 pub const FAIL_REBOOT_OPTION: &str = fail_reboot_option!();
@@ -167,9 +158,6 @@ pub const FAIL_REBOOT_OPTION: &str = fail_reboot_option!();
 /// The serial console's kernel `console=` value (the first serial port,
 /// which a libvirt domain's `<target port='0'/>` is).
 pub const SERIAL_CONSOLE: &str = "ttyS0,115200n8";
-/// Printed on the serial console when the live shell is ready for commands.
-pub const SHELL_READY_MARKER: &str = "___SHELL_READY___";
-
 /// Printed by the live init when no rootfs payload is found; boot tests match it.
 pub const ROOTFS_MISSING_MESSAGE: &str = "Rootfs payload not found";
 
@@ -228,7 +216,6 @@ pub fn init_template_vars() -> Vec<(&'static str, String)> {
         ("LIVE_LOWERDIR", LIVE_LOWERDIR.to_string()),
         ("OVERLAY_DIR", OVERLAY_DIR.to_string()),
         ("NEWROOT", NEWROOT.to_string()),
-        ("PROBE_MOUNT", PROBE_MOUNT.to_string()),
         ("BOOT_INJECTION_MEDIA_MOUNT", BOOT_INJECTION_MEDIA_MOUNT.to_string()),
         ("TEST_HOOKS_DIR", TEST_HOOKS_DIR.to_string()),
         ("SWITCH_ROOT_INIT", SWITCH_ROOT_INIT.to_string()),
@@ -238,7 +225,7 @@ pub fn init_template_vars() -> Vec<(&'static str, String)> {
     ]
 }
 
-/// What in the live initramfs at `path` (a gzip-compressed newc archive) is a
+/// What in the live initramfs at `path` (a compressed newc archive) is a
 /// test hook: the test tree at [`TEST_HOOKS_DIR`], or any file that names the
 /// injection medium's label (the reader in `/init`). Empty for a release
 /// initramfs. Each finding names the archive member.
@@ -248,7 +235,7 @@ pub fn test_hook_findings(path: &std::path::Path) -> std::io::Result<Vec<String>
     test_hook_findings_in(&path.display().to_string(), file)
 }
 
-/// [`test_hook_findings`] for an archive read from `source` (a gzip-compressed
+/// [`test_hook_findings`] for an archive read from `source` (a compressed
 /// newc archive, such as the `.initrd` section of a live UKI); `what` names it
 /// in errors.
 #[cfg(feature = "inspect")]
@@ -257,12 +244,12 @@ pub fn test_hook_findings_in(what: &str, mut source: impl std::io::BufRead) -> s
     let invalid = |why: &str| {
         io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("{what} is not a gzip-compressed newc archive: {why}"),
+            format!("{what} is not a compressed newc archive: {why}"),
         )
     };
     // An initramfs may start with one uncompressed early-microcode newc
     // archive; peek at the first bytes without consuming them, then skip the
-    // archive so the gzip stream follows.
+    // archive so the compressed stream follows.
     let has_microcode = {
         let head = source.fill_buf()?;
         head.len() >= 6 && &head[..6] == b"070701"

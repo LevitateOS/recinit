@@ -211,7 +211,8 @@ ask_passphrase() {
                 ;;
             2) ;;
             # Nothing can be read here: no such serial port, or the input ended.
-            1) busybox echo > /run/unlock/gave_up; return ;;
+            # On the screen an ended input (Ctrl-D) is one try.
+            1) [ "$1" = tty0 ] || { busybox echo > /run/unlock/gave_up; return; } ;;
             *)
                 busybox echo > /run/unlock/fault
                 busybox echo "cryptsetup could not open $3 (exit $rc)."

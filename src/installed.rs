@@ -200,7 +200,7 @@ pub struct InstalledArchive {
     pub files: std::collections::BTreeMap<String, String>,
     pub machines: std::collections::BTreeSet<u16>,
     /// The CPU vendors an uncompressed early-microcode archive in front of
-    /// the gzip stream carries; empty for an image without microcode.
+    /// the compressed stream carries; empty for an image without microcode.
     pub microcode: std::collections::BTreeSet<String>,
     /// The installed `/init`'s text (at most 1 MiB, checked while parsing).
     pub init_text: String,

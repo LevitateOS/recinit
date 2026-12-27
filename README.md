@@ -16,7 +16,8 @@ LevitateOS, EmberOS and AcornOS start with these images. The installed image wor
 - For `build-install`, a root filesystem with util-linux's `blkid`, `e2fsck`, `cryptsetup`, `loadkeys` and the console keymaps of kbd.
 - On the computer that builds: `sh`, `readelf` (binutils), and `xz` when the kernel's modules are compressed with it.
 
-The cpio archive and its gzip compression are written by recinit itself.
+The cpio archive and its compression (zstd for the live image, gzip for the
+installed one) are written by recinit itself.
 
 ## Building
 
@@ -37,7 +38,7 @@ cargo build --release -p recinit
 recinit build-tiny \
   --modules-dir /lib/modules/$(uname -r) \
   --busybox /usr/bin/busybox \
-  --output initramfs.cpio.gz \
+  --output initramfs.img \
   --iso-label MYLINUX \
   --boot-banner "MyLinux initramfs starting..."
 ```
@@ -58,7 +59,7 @@ also needs busybox's `cp` and `find`. recinit checks every `/init` it renders: `
 parses it, a release one has no `BOOT_INJECT` and no `/test-hooks`, a test one
 has both. `recinit::live::test_hook_findings` lists the test hooks in a built
 archive, and `test_hook_findings_in` in one read from memory, such as the
-`.initrd` section of a UKI (the release media gate uses both).
+`.initrd` section of a UKI (which the release media gate uses).
 
 ### Build Install Initramfs
 
@@ -193,7 +194,7 @@ encryption. The image in a release stays gzip: the recab of 1.2 reads only
 that.
 
 The `inspect` feature (on with the default `builder` feature) validates the entire gzip or zstd newc stream, paths,
-duplicates, executable init marker/release and trailer, and reports file hashes
+duplicates, executable init marker/release and trailer, and reports file names
 and ELF architectures.
 
 ## Library Usage
@@ -205,15 +206,11 @@ and ELF architectures.
 
 ### Live (`LIVE_MODULES`, build-tiny)
 
-Minimal modules for booting from ISO/CD:
-Storage drivers (NVMe, SATA, USB, virtio) and ext4/vfat. dm-crypt is built
-into the kernel, so no module is needed for LUKS; no LVM, xfs or btrfs.
-- Virtio (QEMU support)
-- SCSI/CDROM (ISO mounting)
-- NVMe/SATA (real hardware)
-- Loop, EROFS, overlay (live boot)
+Virtio, SCSI and CD-ROM (with isofs), SATA/AHCI, loop and overlay. NVMe, USB
+(host controller and storage) and EROFS are not in the list: the kernel must
+have them built in, as the kernels of these systems do.
 
-### Install (`INSTALL_MODULES`, build-install)
+### Install (`INSTALL_STORAGE_MODULES` and `LUKS_KEYBOARD_MODULES`, build-install)
 
 Storage drivers (NVMe, SATA, USB, virtio) and ext4/vfat. dm-crypt is built
 into the kernel, so no module is needed for LUKS; no LVM, xfs or btrfs.

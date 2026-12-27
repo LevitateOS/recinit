@@ -3,7 +3,7 @@
 //! `kernel/x86/microcode` and one file per vendor,
 //! `kernel/x86/microcode/GenuineIntel.bin` and
 //! `kernel/x86/microcode/AuthenticAMD.bin`, which is what the kernel's early
-//! microcode loader reads. recinit writes these bytes before the gzip stream;
+//! microcode loader reads. recinit writes these bytes before the compressed stream;
 //! `installed` skips them when it parses the installed initramfs.
 
 use anyhow::{Context, Result, bail};
@@ -21,7 +21,7 @@ fn member(vendor: &str) -> String {
 /// Read the one uncompressed newc archive at the start of `reader` (up to and
 /// through its `TRAILER!!!` padding) and return the vendors it carries. Any
 /// other member is refused, so a second `/init` cannot hide in front of the
-/// gzip stream.
+/// compressed stream.
 pub fn parse_prefix<R: Read>(reader: &mut R) -> Result<BTreeSet<String>> {
     let mut vendors = BTreeSet::new();
     let mut total = 0u64;

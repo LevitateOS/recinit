@@ -4,10 +4,8 @@
 
 use recinit::live::ROOTFS_HANDLE;
 use recinit::{LIVE_INIT_APPLETS, LIVE_MODULES};
-use flate2::read::GzDecoder;
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
@@ -46,8 +44,7 @@ fn build(dir: &Path, output: &str) -> Vec<u8> {
 
 /// The newc cpio archive's regular files and symlink targets by path.
 fn entries(archive: &[u8]) -> BTreeMap<String, Vec<u8>> {
-    let mut raw = Vec::new();
-    GzDecoder::new(archive).read_to_end(&mut raw).unwrap();
+    let raw = zstd::stream::decode_all(archive).unwrap();
     let hex = |b: &[u8]| usize::from_str_radix(std::str::from_utf8(b).unwrap(), 16).unwrap();
     let align = |n: usize| (n + 3) & !3;
     let (mut pos, mut out) = (0, BTreeMap::new());
@@ -70,8 +67,8 @@ fn entries(archive: &[u8]) -> BTreeMap<String, Vec<u8>> {
 fn tiny_initramfs_is_complete_and_reproducible() {
     let dir = tempfile::tempdir().unwrap();
     fixture(dir.path());
-    let first = build(dir.path(), "a.cpio.gz");
-    let second = build(dir.path(), "b.cpio.gz");
+    let first = build(dir.path(), "a.img");
+    let second = build(dir.path(), "b.img");
     assert_eq!(first, second, "two builds from the same inputs differ");
 
     let files = entries(&first);

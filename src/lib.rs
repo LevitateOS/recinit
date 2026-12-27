@@ -26,9 +26,9 @@ mod tiny;
 #[cfg(feature = "builder")]
 pub use install::{build_install_initramfs, InstallConfig, INSTALL_INIT_APPLETS, ROOTFS_TOOLS};
 #[cfg(feature = "builder")]
-pub use modules::{INSTALL_MODULES, LIVE_MODULES};
+pub use modules::LIVE_MODULES;
 #[cfg(feature = "builder")]
 pub use tiny::{build_tiny_initramfs, TinyConfig, INITRAMFS_DIRS, LIVE_INIT_APPLETS, TEST_HOOKS_APPLETS};
 
-/// Default gzip level for initramfs archives.
-pub const DEFAULT_GZIP_LEVEL: u32 = 9;
+/// Default gzip level of the installed initramfs.
+pub const DEFAULT_GZIP_LEVEL: u32 = 6;

@@ -28,6 +28,8 @@ pub(crate) fn get_library_dependencies(binary_path: &Path) -> Result<Vec<String>
     }
 
     let output = Command::new("readelf")
+        // The labels are read below; binutils translates them.
+        .env("LC_ALL", "C")
         .args(["-d"])
         .arg(binary_path)
         .output()
@@ -123,6 +125,8 @@ pub(crate) fn get_all_dependencies(
 /// so the loader may belong to a libc the host does not have.
 pub(crate) fn interpreter(binary_path: &Path) -> Result<Option<String>> {
     let output = Command::new("readelf")
+        // The labels are read below; binutils translates them.
+        .env("LC_ALL", "C")
         .args(["-l"])
         .arg(binary_path)
         .output()

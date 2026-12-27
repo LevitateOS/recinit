@@ -34,7 +34,7 @@ pub struct InstallConfig {
 
     pub output: PathBuf,
 
-    /// Gzip compression level (1-9)
+    /// Gzip compression level (1-6; a higher one counts as 6)
     pub gzip_level: u32,
 
     /// The early-microcode archive, written uncompressed in front of the gzip

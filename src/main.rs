@@ -35,7 +35,7 @@ enum Commands {
         busybox: PathBuf,
 
         /// Output path for initramfs
-        #[arg(short, long, default_value = "initramfs.cpio.gz")]
+        #[arg(short, long, default_value = "initramfs.img")]
         output: PathBuf,
 
         /// ISO volume label the init looks for to find the boot media
@@ -47,10 +47,6 @@ enum Commands {
         #[arg(long, default_value = "initramfs starting...")]
         boot_banner: String,
 
-        /// Gzip compression level (1-9)
-        #[arg(long, default_value_t = DEFAULT_GZIP_LEVEL)]
-        gzip_level: u32,
-
         /// Build a test initramfs: its init copies this tree into the live
         /// root and imports the BOOT_INJECT payload. Leave it out for
         /// release media.
@@ -58,8 +54,8 @@ enum Commands {
         test_hooks: Option<PathBuf>,
 
         /// An uncompressed early-microcode cpio archive, checked for the two
-        /// vendor blobs and written in front of the gzip stream so the kernel
-        /// loads microcode first. Leave it out for an image without
+        /// vendor blobs and written in front of the compressed stream so the
+        /// kernel loads microcode first. Leave it out for an image without
         /// microcode (the builder passes the archive it assembles).
         #[arg(long)]
         microcode: Option<PathBuf>,
@@ -83,7 +79,7 @@ enum Commands {
         #[arg(short, long, default_value = recinit::live::INITRAMFS_INSTALLED_FILENAME)]
         output: PathBuf,
 
-        /// Gzip compression level (1-9)
+        /// Gzip compression level (1-6; a higher one counts as 6)
         #[arg(long, default_value_t = DEFAULT_GZIP_LEVEL)]
         gzip_level: u32,
 
@@ -119,7 +115,6 @@ fn main() -> Result<()> {
             output,
             iso_label,
             boot_banner,
-            gzip_level,
             test_hooks,
             microcode,
         } => build_tiny_initramfs(
@@ -129,7 +124,6 @@ fn main() -> Result<()> {
                 output,
                 iso_label,
                 boot_banner,
-                gzip_level,
                 test_hooks,
                 microcode: load_microcode(microcode)?,
             },
