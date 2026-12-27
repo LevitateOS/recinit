@@ -50,8 +50,9 @@
 # /etc stays the root's own, read-only, and the word is "{{SETTINGS_LOCKED}}"
 # with the reason on line 2.
 #
-# On any failure it reboots when the command line has {{FAIL_REBOOT_OPTION}},
-# and opens an emergency shell otherwise.
+# When the passphrase of the root or of /var is not given (the tries are used
+# up, or the input ends), it restarts. On any other failure it reboots when the command line has
+# {{FAIL_REBOOT_OPTION}}, and opens an emergency shell otherwise.
 
 export PATH=/bin
 
@@ -121,7 +122,9 @@ say() { busybox echo "initramfs: $1" > /dev/console; msg "$1"; }
 # once: with `console=ttyS0` /dev/console is the serial port alone, and a
 # person in front of the screen would see nothing. The first right answer
 # counts. It fails when the tries of the screen or of /dev/console are used up,
-# or when no console takes input. The printk level is lowered only while the
+# or when no console takes input. It returns 2 when the passphrase was not
+# given (tries used up, or the input ended) on a container that can be read,
+# else 1. The printk level is lowered only while the
 # passphrase is typed, and restored before returning, so fail() text shows.
 open_luks() {
     busybox mkdir -p /run/cryptsetup
@@ -168,7 +171,11 @@ open_luks() {
         done 2>/dev/null
     fi
     busybox echo "$PRINTK_SAVED" > /proc/sys/kernel/printk
-    [ -e /run/unlock/opened ]
+    [ -e /run/unlock/opened ] && return 0
+    # cryptsetup also exits 1 on a header it cannot read: that is a fault.
+    [ -e /run/unlock/gave_up ] && [ ! -e /run/unlock/fault ] \
+        && /usr/sbin/cryptsetup isLuks "$1" && return 2
+    return 1
 }
 
 # ask_passphrase CONSOLE MAIN DEV NAME LABEL: ask on this process's terminal,
@@ -203,8 +210,13 @@ ask_passphrase() {
                 return
                 ;;
             2) ;;
-            1) return ;; # nothing can be read here: no such serial port
-            *) busybox echo "cryptsetup could not open $3 (exit $rc)."; break ;;
+            # Nothing can be read here: no such serial port, or the input ended.
+            1) busybox echo > /run/unlock/gave_up; return ;;
+            *)
+                busybox echo > /run/unlock/fault
+                busybox echo "cryptsetup could not open $3 (exit $rc)."
+                break
+                ;;
         esac
         try=$((try + 1))
         if [ "$1" = tty0 ] && [ "$LAYOUT" != us ]; then
@@ -213,7 +225,8 @@ ask_passphrase() {
                 || busybox echo "WARNING: the keyboard layout $layout could not be loaded."
         fi
     done
-    busybox echo "$5 was not unlocked. Switch the computer off and on to try again."
+    busybox echo "$5 was not unlocked."
+    busybox echo > /run/unlock/gave_up
     if [ "$1" = tty0 ] || [ "$1" = "$2" ]; then
         busybox echo > /run/unlock/refused
     fi
@@ -317,22 +330,27 @@ load_luks_keyboards() {
     LUKS_KEYBOARDS_LOADED=1
     load_modules {{LUKS_KEYBOARD_MODULE_PATHS}}
 }
-# Enforce signed kernel modules and turn off kexec unless the operator
-# explicitly disables signature checks for this boot. A failure is a warning,
-# never the end of the boot.
+# Enforce signed kernel modules and turn off kexec, each unless the command
+# line says otherwise for this boot. A failure is a warning, never the end of
+# the boot.
 case " $(busybox cat /proc/cmdline) " in
     *" module.sig_enforce=0 "*)
         msg "Module signature checks are off (module.sig_enforce=0 on the command line)." ;;
     *)
         if [ -w /sys/module/module/parameters/sig_enforce ]; then
             busybox echo 1 > /sys/module/module/parameters/sig_enforce \
-                || msg "WARNING: could not turn on module signature checks: unsigned kernel modules will load."
+                || say "WARNING: could not turn on module signature checks: unsigned kernel modules will load."
         else
-            msg "WARNING: could not turn on module signature checks: unsigned kernel modules will load."
+            say "WARNING: could not turn on module signature checks: unsigned kernel modules will load."
         fi
+        ;;
+esac
+case " $(busybox cat /proc/cmdline) " in
+    *" sysctl.kernel.kexec_load_disabled=0 "*) ;;
+    *)
         if [ -w /proc/sys/kernel/kexec_load_disabled ]; then
             busybox echo 1 > /proc/sys/kernel/kexec_load_disabled \
-                || msg "WARNING: could not turn off kexec: root can start another kernel without a reboot."
+                || say "WARNING: could not turn off kexec: root can start another kernel without a reboot."
         fi
         ;;
 esac
@@ -384,8 +402,17 @@ msg "Root device: $DEV"
 if [ "$(/usr/sbin/blkid -c /dev/null -o value -s TYPE "$DEV")" = crypto_LUKS ]; then
     PARTUUID="$(/usr/sbin/blkid -c /dev/null -o value -s PARTUUID "$DEV")"
     NAME="luks-$(busybox echo "$PARTUUID" | busybox tr 'A-Z' 'a-z')"
-    open_luks "$DEV" "$NAME" "The root partition" prompt \
-        || fail "The root partition could not be unlocked. Reboot to try again; from the live medium, 'cryptsetup open $DEV root' accepts the passphrase or the recovery key."
+    open_luks "$DEV" "$NAME" "The root partition" prompt
+    case $? in
+        0) ;;
+        2)
+            # No shell after wrong passphrases.
+            say "ERROR: The root partition was not unlocked: restarting. From the live medium, 'cryptsetup open $DEV root' accepts the passphrase or the recovery key."
+            busybox sync
+            exec busybox reboot -f
+            ;;
+        *) fail "The root partition could not be unlocked. Reboot to try again; from the live medium, 'cryptsetup open $DEV root' accepts the passphrase or the recovery key." ;;
+    esac
     DEV="/dev/mapper/$NAME"
     [ -n "$ROOT_FSTYPE" ] || ROOT_FSTYPE="$(/usr/sbin/blkid -c /dev/null -o value -s TYPE "$DEV")"
 fi
@@ -502,8 +529,17 @@ if [ -n "$IMMUTABLE" ]; then
         STATE_NAME="luks-$(busybox echo "$STATE_PARTUUID" | busybox tr 'A-Z' 'a-z')"
         if ! open_luks "$STATE_DEV" "$STATE_NAME" "The /var partition" key "{{NEWROOT}}/usr/lib/recab/disk.key"; then
             say "The /var partition does not accept this root's disk key; type the passphrase."
-            open_luks "$STATE_DEV" "$STATE_NAME" "The /var partition" prompt \
-                || fail "The /var partition could not be unlocked. Reboot to try again; from the live medium, 'cryptsetup open $STATE_DEV var' accepts the passphrase or the recovery key."
+            open_luks "$STATE_DEV" "$STATE_NAME" "The /var partition" prompt
+            case $? in
+                0) ;;
+                2)
+                    # No shell after wrong passphrases.
+                    say "ERROR: The /var partition was not unlocked: restarting. From the live medium, 'cryptsetup open $STATE_DEV var' accepts the passphrase or the recovery key."
+                    busybox sync
+                    exec busybox reboot -f
+                    ;;
+                *) fail "The /var partition could not be unlocked. Reboot to try again; from the live medium, 'cryptsetup open $STATE_DEV var' accepts the passphrase or the recovery key." ;;
+            esac
         fi
         STATE_DEV="/dev/mapper/$STATE_NAME"
     fi
@@ -518,6 +554,8 @@ if [ -n "$IMMUTABLE" ]; then
     if [ ! -d {{NEWROOT}}/var/roothome ]; then
         busybox rm -rf {{NEWROOT}}/var/.recab-roothome || fail "Clearing an interrupted root-home copy failed"
         busybox cp -a {{NEWROOT}}/root {{NEWROOT}}/var/.recab-roothome || fail "Preserving root's home failed"
+        # On disk before the folder appears: it is never copied again.
+        busybox sync
         busybox mv {{NEWROOT}}/var/.recab-roothome {{NEWROOT}}/var/roothome || fail "Publishing root's home failed"
     fi
     busybox mkdir -p {{NEWROOT}}/var/home || fail "Preparing shared homes failed"
@@ -531,7 +569,8 @@ if [ -n "$IMMUTABLE" ]; then
 
     # Settings in /etc (see the top of this file). Each step sets
     # SETTINGS_REASON and returns 1 on a failure; the boot then goes on with
-    # /etc locked.
+    # /etc locked. restore_saved returns 2 when the restore failed and the
+    # current settings are still in place; the boot goes on with them.
     SETTINGS={{NEWROOT}}/{{SETTINGS_DIR}}
     SETTINGS_WORD=""
     SETTINGS_REASON=""
@@ -702,7 +741,8 @@ if [ -n "$IMMUTABLE" ]; then
     # {{SETTINGS_SAVE_POINT_PREFIX}}<UTC time>, digits after the prefix) over
     # the current one, which goes to this boot's set-aside folder as
     # "{{SETTINGS_UPPER}}" (or "{{SETTINGS_UPPER}}.1", ... when that name is
-    # taken). The saved copy stays, so it can be restored again.
+    # taken). The saved copy stays, so it can be restored again. Returns 2
+    # when it failed with the current settings still in place.
     restore_saved() {
         local number saved="$SETTINGS/$1" base="$SETTINGS/{{SETTINGS_SET_ASIDE_DIR}}/$BOOT_ID" away
         case "$1" in
@@ -722,23 +762,23 @@ if [ -n "$IMMUTABLE" ]; then
         fi
         if ! busybox mkdir -p "$base" || ! aside_name "{{SETTINGS_UPPER}}"; then
             SETTINGS_REASON="there is no free place in ${base#{{NEWROOT}}} for the current settings, so $1 cannot be restored"
-            return 1
+            return 2
         fi
         away="$base/$ASIDE"
         list_moved "$ASIDE"
         if ! busybox mv "$UPPER" "$away"; then
             unlist_moved
             SETTINGS_REASON="moving the current settings aside to restore $1 failed"
-            return 1
+            return 2
         fi
         if ! busybox mkdir -m 0755 "$UPPER" || ! busybox cp -a "$saved/." "$UPPER/"; then
-            busybox rm -rf "$UPPER"
-            if busybox mv "$away" "$UPPER"; then
-                unlist_moved
-            else
-                msg "WARNING: moving the current settings back from ${away#{{NEWROOT}}} failed"
-            fi
             SETTINGS_REASON="copying $1 into place failed"
+            # Not moved into a half copy that could not be removed.
+            if busybox rm -rf "$UPPER" && busybox mv "$away" "$UPPER"; then
+                unlist_moved
+                return 2
+            fi
+            msg "WARNING: moving the current settings back from ${away#{{NEWROOT}}} failed"
             return 1
         fi
         if ! busybox rm -rf "$WORK" || ! busybox mkdir -m 0755 "$WORK"; then
@@ -750,7 +790,8 @@ if [ -n "$IMMUTABLE" ]; then
 
     # Apply the requests file: the last restore line first, then each reset
     # line. The file is removed once every request is applied; after a
-    # failure it stays for the next boot.
+    # failure it stays for the next boot. A restore that failed with the
+    # current settings still in place is given up and named in SETTINGS_NOTE.
     apply_requests() {
         local file="$SETTINGS/{{SETTINGS_REQUESTS}}" line restore=""
         [ -e "$file" ] || [ -L "$file" ] || return 0
@@ -770,7 +811,16 @@ if [ -n "$IMMUTABLE" ]; then
             esac
         done < "$file"
         if [ -n "$restore" ]; then
-            restore_saved "$restore" || { SETTINGS_REASON="$SETTINGS_REASON (the requests stay for the next boot)"; return 1; }
+            restore_saved "$restore"
+            case $? in
+                0) ;;
+                2)
+                    msg "WARNING: $SETTINGS_REASON; the current settings stay in use. Ask for the restore again when the cause is gone."
+                    SETTINGS_NOTE="$SETTINGS_REASON; the current settings are in use"
+                    SETTINGS_REASON=""
+                    ;;
+                *) SETTINGS_REASON="$SETTINGS_REASON (the requests stay for the next boot)"; return 1 ;;
+            esac
         fi
         while IFS= read -r line || [ -n "$line" ]; do
             case "$line" in
@@ -783,6 +833,8 @@ if [ -n "$IMMUTABLE" ]; then
                     ;;
             esac
         done < "$file"
+        # What the requests copied and moved is on disk before they are dropped.
+        busybox sync
         busybox rm -f "$file" || msg "WARNING: removing ${file#{{NEWROOT}}} failed; its requests run again at the next boot"
     }
 

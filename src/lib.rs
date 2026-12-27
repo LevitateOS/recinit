@@ -2,7 +2,7 @@
 //!
 //! Builds a busybox-based live initramfs (`build_tiny_initramfs`) and a
 //! busybox-based installed-system initramfs (`build_install_initramfs`,
-//! independent of the installed init and libc) without root privileges or external tools like dracut. The builder is the default
+//! independent of the installed init and libc) without root privileges. The builder is the default
 //! `builder` feature; without it the crate is only the live protocol
 //! ([`live`]), which the install tools and the tests follow.
 

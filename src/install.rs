@@ -1,4 +1,4 @@
-//! The busybox initramfs that boots an installed system, for either distro:
+//! The busybox initramfs that boots an installed system, for any of our distros:
 //! busybox, the storage modules, root's fsck and blkid taken from the rootfs
 //! with their libraries (found through each binary's own ELF interpreter, so
 //! any libc works), the rootfs's console keymaps for the passphrase prompt,

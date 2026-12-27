@@ -33,6 +33,10 @@ msg() {
     fi
 }
 
+# say TEXT: straight to the console too, which shows the kernel log only above
+# the printk level.
+say() { busybox echo "initramfs: $1" > /dev/console; msg "$1"; }
+
 # A shell on the console; leaving it panics the kernel (it is PID 1).
 emergency_shell() {
     msg "ERROR: $1"
@@ -49,9 +53,9 @@ busybox mount -t devtmpfs devtmpfs /dev || msg "ERROR: mounting /dev failed"
 
 msg "{{BOOT_BANNER}}"
 
-# Enforce signed kernel modules and turn off kexec unless the operator
-# explicitly disables signature checks for this boot. A failure is a warning,
-# never the end of the boot.
+# Enforce signed kernel modules and turn off kexec, each unless the command
+# line says otherwise for this boot. A failure is a warning, never the end of
+# the boot.
 CMDLINE=$(busybox cat /proc/cmdline)
 case " $CMDLINE " in
     *" module.sig_enforce=0 "*)
@@ -59,13 +63,18 @@ case " $CMDLINE " in
     *)
         if [ -w /sys/module/module/parameters/sig_enforce ]; then
             busybox echo 1 > /sys/module/module/parameters/sig_enforce \
-                || msg "WARNING: could not turn on module signature checks: unsigned kernel modules will load."
+                || say "WARNING: could not turn on module signature checks: unsigned kernel modules will load."
         else
-            msg "WARNING: could not turn on module signature checks: unsigned kernel modules will load."
+            say "WARNING: could not turn on module signature checks: unsigned kernel modules will load."
         fi
+        ;;
+esac
+case " $CMDLINE " in
+    *" sysctl.kernel.kexec_load_disabled=0 "*) ;;
+    *)
         if [ -w /proc/sys/kernel/kexec_load_disabled ]; then
             busybox echo 1 > /proc/sys/kernel/kexec_load_disabled \
-                || msg "WARNING: could not turn off kexec: root can start another kernel without a reboot."
+                || say "WARNING: could not turn off kexec: root can start another kernel without a reboot."
         fi
         ;;
 esac

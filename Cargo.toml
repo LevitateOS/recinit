@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 description = "Rootless initramfs builder for Linux"
+repository = "https://github.com/LevitateOS/recinit"
 
 [lib]
 name = "recinit"

@@ -1,28 +1,32 @@
 # recinit
 
-Rootless initramfs builder for Linux. Build initramfs images without requiring root privileges or external tools like dracut.
+recinit builds the initramfs: the small first system that a Linux kernel starts, which finds the real root filesystem and hands over to it. It needs no root rights, so an image can be built by an ordinary user, and what goes into the image comes from the files and folders you name.
 
-## Features
+It builds two kinds:
 
-- **No root required**: Build initramfs as a regular user
-- **No external dependencies**: No dracut, mkinitcpio, or other tools needed
-- **Two initramfs types**:
-  - **Tiny/Live**: Small (~5MB) busybox-based for live ISO boot
-  - **Install**: busybox-based (~5MB) for installed systems of either distro; independent of the installed init and libc
-- **Pure Rust CPIO**: Generates CPIO archives natively without shelling out
-- **Configurable module presets**: Predefined module lists for common scenarios
+- **Live** (`build-tiny`): finds the live medium by its label and starts the system on it.
+- **Installed** (`build-install`): starts an installed system. It checks the root filesystem, asks for the passphrase of an encrypted root, and sets up the two root partitions of an A/B installation.
 
-## Installation
+LevitateOS, EmberOS and AcornOS start with these images. The installed image works with systemd and OpenRC, and with glibc and musl.
 
-```bash
-cargo install --path .
-```
+## What it expects
 
-Or add as a dependency:
+- A static busybox.
+- The module folder of the kernel you will start. That kernel must have EROFS (live), dm-crypt (encrypted roots) and the i8042 and USB HID keyboard drivers (the passphrase prompt) built in, not as modules, as the kernels of these systems do.
+- For `build-install`, a root filesystem with util-linux's `blkid`, `e2fsck`, `cryptsetup`, `loadkeys` and the console keymaps of kbd.
+- On the computer that builds: `sh`, `readelf` (binutils), and `xz` when the kernel's modules are compressed with it.
 
-```toml
-[dependencies]
-recinit = { git = "https://github.com/LevitateOS/recinit" }
+The cpio archive and its gzip compression are written by recinit itself.
+
+## Building
+
+recinit is part of the [LevitateOS](https://github.com/LevitateOS/LevitateOS) workspace and is built from there. You need Rust 1.93 or newer and a C compiler, on x86_64 Linux.
+
+```sh
+git clone --recurse-submodules https://github.com/LevitateOS/LevitateOS.git
+cd LevitateOS
+cargo build --release -p recinit
+./target/release/recinit --help
 ```
 
 ## CLI Usage
@@ -58,15 +62,17 @@ archive, and `test_hook_findings_in` in one read from memory, such as the
 
 ### Build Install Initramfs
 
-One busybox `/init` (`templates/init_installed.template`) boots both installed
-systems. When the rootfs has `recinit-boot` (tools/recboot, a static program),
+One busybox `/init` (`templates/init_installed.template`) boots every installed
+system. When the rootfs has `recinit-boot` (tools/recboot, a static program),
 `/init` starts it as process 1 and it does all that follows; without it the
 script does the same itself. It loads the storage modules, finds `root=PARTUUID|UUID|LABEL=` (with
 a deadline), runs `e2fsck -p` on ext2/3/4, mounts read-only and `switch_root`s
 to `/sbin/init`. The check of the root and of `/var` has no time limit; one
 that still runs after 5 seconds says on the screen that it may take long and
-the computer must not be switched off. A failure reboots when the command line has
-`rd.emergency=reboot` and opens a shell otherwise. `blkid`
+the computer must not be switched off. When the passphrase of the
+root or of /var is not given (the tries are used up, or the input ends), the computer restarts.
+Any other failure reboots when the command
+line has `rd.emergency=reboot` and opens a shell otherwise. `blkid`
 (util-linux), `e2fsck` and `cryptsetup` are copied from `--rootfs` with their
 libraries, found through each binary's own ELF interpreter, so the rootfs may
 be glibc or musl. dm-crypt needs no module (it is built into the kernel),
@@ -112,14 +118,17 @@ The init treats the root in one of two ways, by the kernel command line:
   3. applies `/var/lib/recab/etc/requests` and removes it: first a
      `restore before-<serial>` or `restore saved-<UTC time>` (the current
      upper moves to `set-aside/<boot id>/upper`, the saved one takes its
-     place, the work folder starts empty), then each `reset <path>` (the path is set aside);
+     place, the work folder starts empty), then each `reset <path>` (the path is
+     set aside). `/var` is written to disk before the requests file is removed.
+     A restore that fails with the current settings still in place is logged,
+     named on line 2 of `/run/recab/settings` (which says `shared`) and dropped;
   4. sets aside the paths that always come from the root (fstab, os-release,
      recab's `90-recab-immutable.conf` drop-ins) and removes the ones generated
      from it (`ld.so.cache`, `mtab`, `.updated`, `udev/hwdb.bin`, the account
      lock files `group+`, `gshadow+`, `passwd+`, `shadow+` that a stopped write
      left, and the trust store output: `pki/ca-trust/extracted` when the rootfs given to recinit
      has it, else the bundle `ssl/certs/ca-certificates.crt`). It also removes
-     the trust store's links directly in `pki/tls/certs` (LevitateOS) or
+     the trust store's links directly in `pki/tls/certs` (LevitateOS, EmberOS) or
      `ssl/certs` (AcornOS): entries that are links or whiteouts and are named
      `<8 lowercase hex digits>.<digits>`, in `ssl/certs` also `ca-cert-*.pem`
      or `ca-local-*.pem`. Everything else there, such as a person's own
@@ -142,7 +151,8 @@ The init treats the root in one of two ways, by the kernel command line:
   `subgid` that are regular files, not empty and (the first three) have a
   `root:` line. A file left out is named on the console and on line 2 of
   `/run/recab/settings`, which says `temporary`. A problem with the settings
-  (the bind, the folders, a request, the overlay, no overlay in the kernel)
+  (the bind, the folders, a reset, a restore that leaves the current settings
+  out of place, the overlay, no overlay in the kernel)
   never stops the boot: `/etc` stays the root's own, read-only, and
   `/run/recab/settings` says `locked` with the reason on line 2. The names and
   lists are `src/installed.rs` constants, which recab reads too.
@@ -241,4 +251,4 @@ recinit/
 
 ## License
 
-MIT OR Apache-2.0
+[MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), whichever you prefer.

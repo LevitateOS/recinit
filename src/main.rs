@@ -1,6 +1,6 @@
 //! recinit CLI - Rootless initramfs builder for Linux.
 //!
-//! Build initramfs images without root privileges or external tools like dracut.
+//! Build initramfs images without root privileges.
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -65,7 +65,7 @@ enum Commands {
         microcode: Option<PathBuf>,
     },
 
-    /// Build the busybox initramfs that boots an installed system (either distro)
+    /// Build the busybox initramfs that boots an installed system
     BuildInstall {
         /// The installed system's rootfs (fsck and blkid come from it)
         #[arg(long)]

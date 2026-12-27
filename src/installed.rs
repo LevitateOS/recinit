@@ -22,7 +22,7 @@ pub const LUKS_CRYPTSETUP: &str = "usr/sbin/cryptsetup";
 // once per root, before the root is locked. Paths are relative to the root.
 // ---------------------------------------------------------------------------
 
-/// Recipe in an installed root, on both distros.
+/// Recipe in an installed root, on every distro.
 pub const RECIPE: &str = "usr/bin/recipe";
 /// The record of the system software Recipe wrote into the root; a root
 /// without it has nothing to look through.
