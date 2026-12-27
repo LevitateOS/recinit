@@ -63,7 +63,9 @@ systems. When the rootfs has `recinit-boot` (tools/recboot, a static program),
 `/init` starts it as process 1 and it does all that follows; without it the
 script does the same itself. It loads the storage modules, finds `root=PARTUUID|UUID|LABEL=` (with
 a deadline), runs `e2fsck -p` on ext2/3/4, mounts read-only and `switch_root`s
-to `/sbin/init`. A failure reboots when the command line has
+to `/sbin/init`. The check of the root and of `/var` has no time limit; one
+that still runs after 5 seconds says on the screen that it may take long and
+the computer must not be switched off. A failure reboots when the command line has
 `rd.emergency=reboot` and opens a shell otherwise. `blkid`
 (util-linux), `e2fsck` and `cryptsetup` are copied from `--rootfs` with their
 libraries, found through each binary's own ELF interpreter, so the rootfs may

@@ -234,6 +234,18 @@ fail() {
     exec busybox sh
 }
 
+# check_fs DEV: `e2fsck -p` of the root or /var, its exit code. It has no time
+# limit; one that still runs after 5 seconds says so on the screen.
+check_fs() {
+    ( busybox sleep 5 && say "Checking the filesystem of $1. This may take long: do not switch the computer off." ) &
+    local note=$! rc
+    /usr/sbin/e2fsck -p "$1"
+    rc=$?
+    kill "$note" 2>/dev/null
+    wait "$note" 2>/dev/null
+    return "$rc"
+}
+
 busybox mount -t proc proc /proc || msg "ERROR: mounting /proc failed"
 busybox mount -t sysfs sysfs /sys || msg "ERROR: mounting /sys failed"
 busybox mount -t devtmpfs devtmpfs /dev || msg "ERROR: mounting /dev failed"
@@ -386,7 +398,7 @@ case "$ROOT_FSTYPE" in
     ext2|ext3|ext4)
         # Preen: exit 0 = clean, 1 = errors fixed, 2 = fixed and a reboot is
         # advised (the root is not mounted yet, so continuing is safe).
-        busybox timeout -k 5 60 /usr/sbin/e2fsck -p "$DEV"
+        check_fs "$DEV"
         rc=$?
         [ "$rc" -le 3 ] || fail "fsck of $DEV failed (e2fsck exit $rc); the filesystem needs a manual repair"
         ;;
@@ -497,7 +509,7 @@ if [ -n "$IMMUTABLE" ]; then
     fi
     [ "$(/usr/sbin/blkid -c /dev/null -o value -s TYPE "$STATE_DEV")" = ext4 ] \
         || fail "The /var partition is not ext4"
-    busybox timeout -k 5 60 /usr/sbin/e2fsck -p "$STATE_DEV"
+    check_fs "$STATE_DEV"
     [ "$?" -le 3 ] || fail "The /var partition needs a manual filesystem repair"
     busybox mount -t ext4 -o rw "$STATE_DEV" {{NEWROOT}}/var || fail "Mounting the writable /var failed"
 
