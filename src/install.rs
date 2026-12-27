@@ -264,6 +264,7 @@ fn settings_template_vars(rootfs: &Path) -> Vec<(String, String)> {
         ),
         ("SETTINGS_SET_ASIDE", i::SETTINGS_SET_ASIDE.join(" ")),
         ("SETTINGS_REMOVE", i::settings_remove(rootfs).join(" ")),
+        ("SSL_CERTS", i::SSL_CERTS.to_string()),
         (
             "SETTINGS_HASH_LINKS",
             i::hash_links(rootfs).unwrap_or_default().to_string(),

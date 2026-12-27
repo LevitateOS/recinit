@@ -117,7 +117,7 @@ pub const SETTINGS_SET_ASIDE: &[&str] = &[
 /// again: when the upper holds one, the init removes it. The account files'
 /// `<file>+` names are the lock files busybox, shadow-utils and Recipe make
 /// while they change accounts; at boot nothing can hold them, so one left in
-/// the upper is from a write that stopped. The trust store output of the OS
+/// the upper is from a write that stopped. The trust store's generated output
 /// is added by [`settings_remove`].
 pub const SETTINGS_REMOVE: &[&str] = &[
     "ld.so.cache",
@@ -132,14 +132,18 @@ pub const SETTINGS_REMOVE: &[&str] = &[
 
 /// LevitateOS's trust store output (`update-ca-trust`), relative to /etc.
 pub const CA_TRUST_EXTRACTED: &str = "pki/ca-trust/extracted";
-/// AcornOS's trust store output (`update-ca-certificates`), relative to /etc.
+/// AcornOS's trust store folder, relative to /etc. `update-ca-certificates`
+/// writes [`SSL_CERTS_BUNDLE`] and links there; a person's own certificates may
+/// be in it too.
 pub const SSL_CERTS: &str = "ssl/certs";
+/// The bundle `update-ca-certificates` writes in [`SSL_CERTS`].
+pub const SSL_CERTS_BUNDLE: &str = "ssl/certs/ca-certificates.crt";
 
 /// The trust store output of the root at `rootfs`, relative to /etc:
 /// [`CA_TRUST_EXTRACTED`] when `etc/pki/ca-trust/extracted` is a folder there
 /// (LevitateOS), else [`SSL_CERTS`] when `etc/ssl/certs` exists (AcornOS),
-/// else none. A copy in the upper would hide the bundle of every later
-/// release, so each boot starts from the one the root ships.
+/// else none. A copy of the generated files in the upper would hide the bundle
+/// of every later release, so each boot starts from the one the root ships.
 pub fn trust_store_output(rootfs: &std::path::Path) -> Option<&'static str> {
     let etc = rootfs.join("etc");
     if std::fs::symlink_metadata(etc.join(CA_TRUST_EXTRACTED)).is_ok_and(|m| m.is_dir()) {
@@ -151,22 +155,41 @@ pub fn trust_store_output(rootfs: &std::path::Path) -> Option<&'static str> {
     }
 }
 
-/// LevitateOS's folder of trust store hash links, relative to /etc: the
-/// init removes from the upper the entries directly in it named
-/// `<8 lowercase hex digits>.<digits>` that are links or whiteouts.
+/// LevitateOS's folder of trust store hash links, relative to /etc.
 pub const CA_HASH_LINKS: &str = "pki/tls/certs";
 
+/// The folder in which the init removes the trust store's links one by one:
 /// [`CA_HASH_LINKS`] for a root whose trust store output is
-/// [`CA_TRUST_EXTRACTED`] (LevitateOS), else none.
+/// [`CA_TRUST_EXTRACTED`] (LevitateOS), [`SSL_CERTS`] for one whose output is
+/// there (AcornOS), else none. Removed are the entries directly in it that are
+/// links or whiteouts named `<8 lowercase hex digits>.<digits>`, in
+/// [`SSL_CERTS`] also `ca-cert-*.pem` and `ca-local-*.pem`. Every other entry
+/// stays. [`SSL_CERTS`] itself goes when it is a link or a whiteout. An
+/// [`SSL_CERTS`] folder made again after the root's was removed carries the
+/// overlay's mark that hides the root's own: recinit-boot clears it, the
+/// script init cannot.
 pub fn hash_links(rootfs: &std::path::Path) -> Option<&'static str> {
-    (trust_store_output(rootfs) == Some(CA_TRUST_EXTRACTED)).then_some(CA_HASH_LINKS)
+    trust_store_output(rootfs).map(|output| {
+        if output == CA_TRUST_EXTRACTED {
+            CA_HASH_LINKS
+        } else {
+            SSL_CERTS
+        }
+    })
 }
 
-/// Everything the init removes from the upper for the root at `rootfs`:
-/// [`SETTINGS_REMOVE`] and the root's trust store output.
+/// Everything the init removes whole from the upper for the root at `rootfs`:
+/// [`SETTINGS_REMOVE`] and the trust store's generated output,
+/// [`CA_TRUST_EXTRACTED`] or [`SSL_CERTS_BUNDLE`].
 pub fn settings_remove(rootfs: &std::path::Path) -> Vec<&'static str> {
     let mut paths = SETTINGS_REMOVE.to_vec();
-    paths.extend(trust_store_output(rootfs));
+    paths.extend(trust_store_output(rootfs).map(|output| {
+        if output == SSL_CERTS {
+            SSL_CERTS_BUNDLE
+        } else {
+            output
+        }
+    }));
     paths
 }
 

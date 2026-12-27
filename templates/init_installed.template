@@ -38,8 +38,8 @@
 #      copied over the current one, which goes to the set-aside folder; the
 #      saved copy stays), then each `reset <path>` (the path goes there);
 #   4. sets aside the paths that always come from the root and removes the
-#      ones generated from it (on LevitateOS also the trust store's hash links
-#      in pki/tls/certs). "Set aside" moves a path to
+#      ones generated from it (also the trust store's links, in pki/tls/certs
+#      on LevitateOS and in {{SSL_CERTS}} on AcornOS). "Set aside" moves a path to
 #      /{{SETTINGS_DIR}}/{{SETTINGS_SET_ASIDE_DIR}}/<boot id>/ and lists it in
 #      {{SETTINGS_MOVED_LIST}} there, before the move; when that name is taken
 #      there, it uses <name>.1, <name>.2, ... and lists that name;
@@ -540,8 +540,7 @@ if [ -n "$IMMUTABLE" ]; then
     UPPER=""
     WORK=""
     ASIDE=""
-    # LevitateOS only: the folder of the trust store's hash links (empty on
-    # AcornOS).
+    # The folder of the trust store's links, removed one by one.
     HASH_LINKS="{{SETTINGS_HASH_LINKS}}"
 
     # Write {{SETTINGS_FILE}}: the word, and the reason or note as line 2.
@@ -665,22 +664,29 @@ if [ -n "$IMMUTABLE" ]; then
         msg "Removed /etc/$1 from the stored settings; it is generated from the root."
     }
 
-    # LevitateOS: remove the trust store's hash links directly in the upper's
-    # folder $1 (relative to /etc): entries named <8 lowercase hex digits>.<digits>
-    # that are links or whiteouts. They come from the root's trust store; a
-    # copy in the upper would point at an old bundle or hide a new one.
-    # Everything else, and the folder, stays.
+    # Remove the trust store's links directly in the upper's folder $1
+    # (relative to /etc): entries named <8 lowercase hex digits>.<digits>, on
+    # AcornOS ({{SSL_CERTS}}) also ca-cert-*.pem and ca-local-*.pem, that are
+    # links or whiteouts. They come from the root's trust store; a copy in the
+    # upper would point at an old bundle or hide a new one. Everything else,
+    # and the folder, stays. {{SSL_CERTS}} itself goes when it is a link or a
+    # whiteout.
     remove_hash_links() {
         local dir="$UPPER/$1" entry name count=0
-        [ -d "$dir" ] && [ ! -L "$dir" ] || return 0
+        if [ ! -d "$dir" ] || [ -L "$dir" ]; then
+            [ "$1" != "{{SSL_CERTS}}" ] || remove_generated "$1" || return 1
+            return 0
+        fi
         inside_upper "$1/x" || return 0
         for entry in "$dir"/*; do
             name="${entry##*/}"
             case "$name" in
-                [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f].[0-9]*) ;;
+                ca-cert-*.pem|ca-local-*.pem) [ "$1" = "{{SSL_CERTS}}" ] || continue ;;
+                [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f].[0-9]*)
+                    case "${name#*.}" in *[!0-9]*) continue ;; esac
+                    ;;
                 *) continue ;;
             esac
-            case "${name#*.}" in *[!0-9]*) continue ;; esac
             if [ -L "$entry" ] || [ -c "$entry" ]; then
                 if ! busybox rm -f "$entry"; then
                     SETTINGS_REASON="removing /etc/$1/$name from the stored settings failed"
@@ -689,7 +695,7 @@ if [ -n "$IMMUTABLE" ]; then
                 count=$((count + 1))
             fi
         done
-        [ "$count" -eq 0 ] || msg "Removed $count trust store hash links from /etc/$1 in the stored settings; they come from the root."
+        [ "$count" -eq 0 ] || msg "Removed $count trust store links from /etc/$1 in the stored settings; they come from the root."
     }
 
     # Copy the saved upper $1 ({{SETTINGS_SAVED_PREFIX}}<serial> or

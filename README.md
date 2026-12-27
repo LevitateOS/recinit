@@ -118,10 +118,15 @@ The init treats the root in one of two ways, by the kernel command line:
      from it (`ld.so.cache`, `mtab`, `.updated`, `udev/hwdb.bin`, the account
      lock files `group+`, `gshadow+`, `passwd+`, `shadow+` that a stopped write
      left, and the trust store output: `pki/ca-trust/extracted` when the rootfs given to recinit
-     has it, else `ssl/certs`). With `pki/ca-trust/extracted` (LevitateOS) it
-     also removes the trust store's hash links directly in
-     `pki/tls/certs`: entries named `<8 lowercase hex digits>.<digits>` that
-     are links or whiteouts; everything else there, and the folder, stays.
+     has it, else the bundle `ssl/certs/ca-certificates.crt`). It also removes
+     the trust store's links directly in `pki/tls/certs` (LevitateOS) or
+     `ssl/certs` (AcornOS): entries that are links or whiteouts and are named
+     `<8 lowercase hex digits>.<digits>`, in `ssl/certs` also `ca-cert-*.pem`
+     or `ca-local-*.pem`. Everything else there, such as a person's own
+     certificates, and the folder, stays. An `ssl/certs` that is itself a link
+     or a whiteout is removed. A folder there made again after the root's was
+     removed hides the root's certificates; `recinit-boot` makes them show
+     again, the script init does not.
      "Set aside" moves a path to `/var/lib/recab/etc/set-aside/<boot id>/`
      and lists it in `.recab-moved` there, before the move. When that name is
      taken there (a reset below an earlier one, a reset after a restore, a
