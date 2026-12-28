@@ -54,6 +54,11 @@ pub(crate) fn build_archive(
         out.write_all(prefix)?;
         build_cpio(scratch.path(), &mut out, compression)?;
         out.flush().context("flushing initramfs archive")?;
+        out.into_inner()
+            .map_err(|e| e.into_error())
+            .context("flushing initramfs archive")?
+            .sync_all()
+            .context("syncing initramfs archive")?;
     }
     // A temporary file is private; the initramfs is an ordinary readable file.
     fs::set_permissions(archive.path(), fs::Permissions::from_mode(0o644))?;
@@ -152,8 +157,13 @@ impl<W: Write> CpioWriter<W> {
 
         // newc sizes are 32-bit.
         let too_large = |_| anyhow::anyhow!("'{}' is too large for a newc archive (4 GiB at most)", path.display());
-        let filesize = if file_type.is_symlink() {
-            u32::try_from(fs::read_link(path)?.as_os_str().len()).map_err(too_large)?
+        let link_target = if file_type.is_symlink() {
+            Some(fs::read_link(path)?)
+        } else {
+            None
+        };
+        let filesize = if let Some(ref target) = link_target {
+            u32::try_from(target.as_os_str().len()).map_err(too_large)?
         } else if file_type.is_file() {
             u32::try_from(metadata.len()).map_err(too_large)?
         } else {
@@ -168,14 +178,19 @@ impl<W: Write> CpioWriter<W> {
         let nlink = if file_type.is_dir() { 2 } else { 1 };
         self.write_header(ino, mode, nlink, filesize, name)?;
 
-        if file_type.is_symlink() {
-            let target = fs::read_link(path)?;
+        if let Some(target) = link_target {
             let target_bytes = target.as_os_str().as_encoded_bytes();
             self.writer.write_all(target_bytes)?;
             self.write_padding(target_bytes.len())?;
         } else if file_type.is_file() && filesize > 0 {
             let mut file = File::open(path)?;
-            io::copy(&mut file, &mut self.writer)?;
+            let copied = io::copy(&mut file, &mut self.writer)?;
+            if copied != u64::from(filesize) {
+                bail!(
+                    "'{}' changed size while archiving (expected {filesize} bytes, copied {copied})",
+                    path.display()
+                );
+            }
             self.write_padding(filesize as usize)?;
         }
 

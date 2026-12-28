@@ -30,7 +30,7 @@ pub(crate) fn get_library_dependencies(binary_path: &Path) -> Result<Vec<String>
     let output = Command::new("readelf")
         // The labels are read below; binutils translates them.
         .env("LC_ALL", "C")
-        .args(["-d"])
+        .args(["-d", "--"])
         .arg(binary_path)
         .output()
         .context("readelf command not found - install binutils")?;
@@ -127,7 +127,7 @@ pub(crate) fn interpreter(binary_path: &Path) -> Result<Option<String>> {
     let output = Command::new("readelf")
         // The labels are read below; binutils translates them.
         .env("LC_ALL", "C")
-        .args(["-l"])
+        .args(["-l", "--"])
         .arg(binary_path)
         .output()
         .context("readelf command not found - install binutils")?;

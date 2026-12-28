@@ -301,6 +301,97 @@ fn skip_bytes<R: Read>(r: &mut R, mut n: usize) -> Result<()> {
     Ok(())
 }
 
+const MAX_TAILOR_DECOMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_MICROCODE_PREFIX_BYTES: u64 = 64 * 1024 * 1024;
+
+struct CappedReader<R> {
+    inner: R,
+    remaining: u64,
+}
+
+impl<R: Read> Read for CappedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.remaining == 0 {
+            let mut probe = [0u8; 1];
+            return match self.inner.read(&mut probe)? {
+                0 => Ok(0),
+                _ => Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "decompressed initramfs exceeds 512 MiB cap",
+                )),
+            };
+        }
+        let take = (buf.len() as u64).min(self.remaining) as usize;
+        let n = self.inner.read(&mut buf[..take])?;
+        self.remaining -= n as u64;
+        Ok(n)
+    }
+}
+
+fn create_temp_sibling_nofollow(dst: &Path) -> Result<(std::path::PathBuf, std::fs::File)> {
+    use std::os::unix::fs::OpenOptionsExt;
+    const LINUX_O_NOFOLLOW: i32 = 0o400000;
+    let name = dst.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
+    let mut urandom = std::fs::File::open("/dev/urandom").context("opening /dev/urandom")?;
+    for _ in 0..16 {
+        let mut bytes = [0u8; 8];
+        urandom.read_exact(&mut bytes).context("reading /dev/urandom")?;
+        let mut suffix = String::with_capacity(16);
+        for b in bytes {
+            use std::fmt::Write as _;
+            let _ = write!(&mut suffix, "{b:02x}");
+        }
+        let tmp = dst.with_file_name(format!(".{name}.tmp-{suffix}"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(LINUX_O_NOFOLLOW)
+            .mode(0o644)
+            .open(&tmp)
+        {
+            Ok(file) => return Ok((tmp, file)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(anyhow::Error::new(err)
+                    .context(format!("creating tailored initramfs temp {}", tmp.display())));
+            }
+        }
+    }
+    bail!("failed to allocate unique temp file for {}", dst.display())
+}
+
+fn commit_temp_vfat_safe(tmp: &Path, dst: &Path) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    const LINUX_O_NOFOLLOW: i32 = 0o400000;
+    const LINUX_O_DIRECTORY: i32 = 0o200000;
+    const LINUX_EINVAL: i32 = 22;
+    std::fs::rename(tmp, dst)
+        .with_context(|| format!("renaming '{}' to '{}'", tmp.display(), dst.display()))?;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(LINUX_O_NOFOLLOW)
+        .open(dst)
+        .and_then(|f| f.sync_all())
+        .with_context(|| format!("syncing '{}'", dst.display()))?;
+    if let Some(parent) = dst.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if let Err(err) = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(LINUX_O_DIRECTORY)
+            .open(parent)
+            .and_then(|d| d.sync_all())
+        {
+            if err.raw_os_error() != Some(LINUX_EINVAL) {
+                return Err(anyhow::Error::new(err)
+                    .context(format!("syncing '{}'", parent.display())));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Tailor an installed `initramfs.img` for this machine by streaming directly
 /// to disk (avoiding 4× full-archive RAM copies):
 /// 1. Stripping the non-matching CPU vendor's early microcode blob (when
@@ -316,8 +407,9 @@ fn skip_bytes<R: Read>(r: &mut R, mut n: usize) -> Result<()> {
 /// shell too.
 ///
 /// Accepts either gzip (`1f 8b`) or zstd (`28 b5 2f fd`) trailing streams.
-/// Writes the tailored image to `dst` and returns `Ok(true)` if written, or
-/// `Ok(false)` if `src` had an unexpected layout (caller should copy verbatim).
+/// Writes the tailored image to `dst` atomically (vfat-safe: no `fchmod` on
+/// ESP) and returns `Ok(true)` if written, or `Ok(false)` if `src` had an
+/// unexpected layout (caller should copy verbatim).
 pub fn tailor_initramfs_for_host(
     src: &Path,
     dst: &Path,
@@ -332,143 +424,22 @@ pub fn tailor_initramfs_for_host(
     let has_prefix = in_file.read_exact(&mut magic).is_ok() && &magic == b"070701";
     in_file.seek(SeekFrom::Start(0))?;
 
-    let mut out_file = BufWriter::with_capacity(
-        256 * 1024,
-        std::fs::File::create(dst)
-            .with_context(|| format!("creating tailored initramfs {}", dst.display()))?,
-    );
+    let (tmp_path, raw_out) = create_temp_sibling_nofollow(dst)?;
+    let write_res: Result<bool> = (|| {
+        let mut out_file = BufWriter::with_capacity(256 * 1024, raw_out);
 
-    // 1. Optional uncompressed early-microcode newc cpio prefix.
-    if has_prefix {
-        // First scan prefix headers only to verify layout and check for host vendor.
-        let mut found_host = false;
-        let mut parse_ok = true;
-        let mut saw_trailer = false;
-        let mut prefix_len = 0u64;
-        loop {
-            let mut hdr = [0u8; 110];
-            if in_file.read_exact(&mut hdr).is_err() || &hdr[..6] != b"070701" {
-                parse_ok = false;
-                break;
-            }
-            let hex = |from: usize, to: usize| -> Option<usize> {
-                let s = std::str::from_utf8(&hdr[from..to]).ok()?;
-                usize::from_str_radix(s, 16).ok()
-            };
-            let (Some(size), Some(namesize)) = (hex(54, 62), hex(94, 102)) else {
-                parse_ok = false;
-                break;
-            };
-            if namesize == 0 || namesize > 4096 {
-                parse_ok = false;
-                break;
-            }
-            let name_pad = (4 - (110 + namesize) % 4) % 4;
-            let data_pad = (4 - (size % 4)) % 4;
-            let mut name_bytes = vec![0u8; namesize];
-            if in_file.read_exact(&mut name_bytes).is_err() || name_bytes.last() != Some(&0) {
-                parse_ok = false;
-                break;
-            }
-            let name_str = std::str::from_utf8(&name_bytes[..namesize - 1]).unwrap_or("");
-            let trimmed = name_str.strip_prefix("./").unwrap_or(name_str);
-            if in_file.seek(SeekFrom::Current((name_pad + size + data_pad) as i64)).is_err() {
-                parse_ok = false;
-                break;
-            }
-            prefix_len += (110 + namesize + name_pad + size + data_pad) as u64;
-            if trimmed == "TRAILER!!!" {
-                saw_trailer = true;
-                break;
-            }
-            if let Some(v) = host_vendor {
-                if trimmed == member(v) {
-                    found_host = true;
-                }
-            }
-        }
-        if !(parse_ok && saw_trailer) {
-            let _ = std::fs::remove_file(dst);
-            return Ok(false);
-        }
-        in_file.seek(SeekFrom::Start(0))?;
-        if let (Some(vendor), true) = (host_vendor, found_host) {
-            let want_member = member(vendor);
+        // 1. Optional uncompressed early-microcode newc cpio prefix.
+        if has_prefix {
+            // First scan prefix headers only to verify allowlist layout and check for host vendor.
+            let mut found_host = false;
+            let mut parse_ok = true;
+            let mut saw_trailer = false;
+            let mut prefix_len = 0u64;
+            let mut prefix_data_total = 0u64;
             loop {
                 let mut hdr = [0u8; 110];
-                in_file.read_exact(&mut hdr)?;
-                let hex = |from: usize, to: usize| -> Result<usize> {
-                    let s = std::str::from_utf8(&hdr[from..to])?;
-                    Ok(usize::from_str_radix(s, 16)?)
-                };
-                let size = hex(54, 62)?;
-                let namesize = hex(94, 102)?;
-                let name_pad = (4 - (110 + namesize) % 4) % 4;
-                let data_pad = (4 - (size % 4)) % 4;
-                let mut name_bytes = vec![0u8; namesize];
-                in_file.read_exact(&mut name_bytes)?;
-                skip_bytes(&mut in_file, name_pad)?;
-                let name_str = std::str::from_utf8(&name_bytes[..namesize - 1]).unwrap_or("");
-                let trimmed = name_str.strip_prefix("./").unwrap_or(name_str);
-                let is_other_vendor = VENDORS
-                    .iter()
-                    .any(|v| member(v) == trimmed && trimmed != want_member);
-                if is_other_vendor {
-                    skip_bytes(&mut in_file, size + data_pad)?;
-                } else {
-                    write_raw_cpio_stream(&mut out_file, &hdr, &name_bytes, &mut in_file, size)?;
-                    skip_bytes(&mut in_file, data_pad)?;
-                }
-                if trimmed == "TRAILER!!!" {
-                    break;
-                }
-            }
-        } else {
-            let mut take = (&in_file).take(prefix_len);
-            std::io::copy(&mut take, &mut out_file)?;
-        }
-    }
-
-    // 2. Trailing gzip- or zstd-compressed initramfs cpio stream.
-    let stream_pos = in_file.stream_position()?;
-    let mut buf_in = BufReader::with_capacity(256 * 1024, in_file);
-    let head = std::io::BufRead::fill_buf(&mut buf_in)?;
-    let is_gzip = head.len() >= 2 && head[..2] == [0x1f, 0x8b];
-    let is_zstd = head.len() >= 4 && head[..4] == [0x28, 0xb5, 0x2f, 0xfd];
-    if is_gzip || is_zstd {
-        let mut dec: Box<dyn Read> = if is_zstd {
-            Box::new(zstd::stream::read::Decoder::with_buffer(buf_in)?)
-        } else {
-            Box::new(flate2::bufread::GzDecoder::new(buf_in))
-        };
-        let mut first_hdr = [0u8; 110];
-        let is_cpio = read_exact_or_eof(&mut dec, &mut first_hdr).unwrap_or(false)
-            && &first_hdr[..6] == b"070701";
-        if !is_cpio {
-            drop(dec);
-            let mut f = std::fs::File::open(src)?;
-            f.seek(SeekFrom::Start(stream_pos))?;
-            std::io::copy(&mut f, &mut out_file)?;
-        } else {
-            let want_bmap = keymap.map(|km| format!("{km}.bmap"));
-            let mut enc = zstd::stream::write::Encoder::new(&mut out_file, 3)?;
-            let mut pending_hdr = Some(first_hdr);
-            let mut ok = true;
-            let mut saw_trailer = false;
-            loop {
-                let hdr = match pending_hdr.take() {
-                    Some(h) => h,
-                    None => {
-                        let mut h = [0u8; 110];
-                        if !read_exact_or_eof(&mut dec, &mut h).unwrap_or(false) {
-                            ok = false;
-                            break;
-                        }
-                        h
-                    }
-                };
-                if &hdr[..6] != b"070701" {
-                    ok = false;
+                if in_file.read_exact(&mut hdr).is_err() || &hdr[..6] != b"070701" {
+                    parse_ok = false;
                     break;
                 }
                 let hex = |from: usize, to: usize| -> Option<usize> {
@@ -476,68 +447,313 @@ pub fn tailor_initramfs_for_host(
                     usize::from_str_radix(s, 16).ok()
                 };
                 let (Some(size), Some(namesize)) = (hex(54, 62), hex(94, 102)) else {
-                    ok = false;
+                    parse_ok = false;
                     break;
                 };
                 if namesize == 0 || namesize > 4096 {
-                    ok = false;
+                    parse_ok = false;
                     break;
                 }
                 let name_pad = (4 - (110 + namesize) % 4) % 4;
                 let data_pad = (4 - (size % 4)) % 4;
                 let mut name_bytes = vec![0u8; namesize];
-                if dec.read_exact(&mut name_bytes).is_err() || name_bytes.last() != Some(&0) {
-                    ok = false;
+                if in_file.read_exact(&mut name_bytes).is_err() || name_bytes.last() != Some(&0) {
+                    parse_ok = false;
                     break;
                 }
-                if skip_bytes(&mut dec, name_pad).is_err() {
-                    ok = false;
+                let Ok(name_str) = std::str::from_utf8(&name_bytes[..namesize - 1]) else {
+                    parse_ok = false;
                     break;
-                }
-                let name_str =
-                    std::str::from_utf8(&name_bytes[..namesize - 1]).unwrap_or("");
+                };
                 let trimmed = name_str.strip_prefix("./").unwrap_or(name_str);
-
-                let skip_bmap = trimmed
-                    .strip_prefix("usr/share/recinit/kmaps/")
-                    .is_some_and(|f| {
-                        f.ends_with(".bmap")
-                            && want_bmap
-                                .as_deref()
-                                .is_some_and(|want| f != "us.bmap" && f != want)
-                    });
-                if !skip_bmap {
-                    write_raw_cpio_stream(&mut enc, &hdr, &name_bytes, &mut dec, size)?;
-                } else {
-                    skip_bytes(&mut dec, size)?;
-                }
-                if skip_bytes(&mut dec, data_pad).is_err() {
-                    ok = false;
+                let Some(skip_total) = (name_pad as u64)
+                    .checked_add(size as u64)
+                    .and_then(|v| v.checked_add(data_pad as u64))
+                else {
+                    parse_ok = false;
                     break;
-                }
+                };
+                let Ok(skip_i64) = i64::try_from(skip_total) else {
+                    parse_ok = false;
+                    break;
+                };
                 if trimmed == "TRAILER!!!" {
+                    if size != 0 {
+                        parse_ok = false;
+                        break;
+                    }
+                    if in_file.seek(SeekFrom::Current(skip_i64)).is_err() {
+                        parse_ok = false;
+                        break;
+                    }
+                    prefix_len = match prefix_len
+                        .checked_add(110 + namesize as u64)
+                        .and_then(|v| v.checked_add(skip_total))
+                    {
+                        Some(v) => v,
+                        None => {
+                            parse_ok = false;
+                            break;
+                        }
+                    };
                     saw_trailer = true;
                     break;
                 }
+                // Enforce the same microcode allowlist as parse_prefix.
+                if let Some(vendor) = VENDORS.iter().find(|v| member(v) == trimmed) {
+                    prefix_data_total = match prefix_data_total.checked_add(size as u64) {
+                        Some(v) if v <= MAX_MICROCODE_PREFIX_BYTES => v,
+                        _ => {
+                            parse_ok = false;
+                            break;
+                        }
+                    };
+                    if host_vendor == Some(*vendor) {
+                        found_host = true;
+                    }
+                } else if ["kernel", "kernel/x86", "kernel/x86/microcode"].contains(&trimmed) {
+                    if size != 0 {
+                        parse_ok = false;
+                        break;
+                    }
+                } else {
+                    parse_ok = false;
+                    break;
+                }
+                if in_file.seek(SeekFrom::Current(skip_i64)).is_err() {
+                    parse_ok = false;
+                    break;
+                }
+                prefix_len = match prefix_len
+                    .checked_add(110 + namesize as u64)
+                    .and_then(|v| v.checked_add(skip_total))
+                {
+                    Some(v) => v,
+                    None => {
+                        parse_ok = false;
+                        break;
+                    }
+                };
             }
-            // To the end: only there the checksum of the source is compared.
-            let whole = std::io::copy(&mut dec, &mut std::io::sink()).is_ok();
-            if ok && saw_trailer && whole {
-                enc.finish()?;
-            } else {
-                drop(enc);
-                drop(out_file);
-                let _ = std::fs::remove_file(dst);
+            if !(parse_ok && saw_trailer) {
                 return Ok(false);
             }
+            in_file.seek(SeekFrom::Start(0))?;
+            if let (Some(vendor), true) = (host_vendor, found_host) {
+                let want_member = member(vendor);
+                loop {
+                    let mut hdr = [0u8; 110];
+                    in_file.read_exact(&mut hdr)?;
+                    let hex = |from: usize, to: usize| -> Result<usize> {
+                        let s = std::str::from_utf8(&hdr[from..to])?;
+                        Ok(usize::from_str_radix(s, 16)?)
+                    };
+                    let size = hex(54, 62)?;
+                    let namesize = hex(94, 102)?;
+                    let name_pad = (4 - (110 + namesize) % 4) % 4;
+                    let data_pad = (4 - (size % 4)) % 4;
+                    let mut name_bytes = vec![0u8; namesize];
+                    in_file.read_exact(&mut name_bytes)?;
+                    skip_bytes(&mut in_file, name_pad)?;
+                    let name_str = std::str::from_utf8(&name_bytes[..namesize - 1])?;
+                    let trimmed = name_str.strip_prefix("./").unwrap_or(name_str);
+                    if trimmed == "TRAILER!!!" {
+                        if size != 0 {
+                            return Ok(false);
+                        }
+                        write_raw_cpio_stream(&mut out_file, &hdr, &name_bytes, &mut in_file, 0)?;
+                        break;
+                    }
+                    let is_other_vendor = VENDORS
+                        .iter()
+                        .any(|v| member(v) == trimmed && trimmed != want_member);
+                    let is_allowed = VENDORS.iter().any(|v| member(v) == trimmed)
+                        || (["kernel", "kernel/x86", "kernel/x86/microcode"].contains(&trimmed)
+                            && size == 0);
+                    if !is_allowed {
+                        return Ok(false);
+                    }
+                    if is_other_vendor {
+                        skip_bytes(&mut in_file, size + data_pad)?;
+                    } else {
+                        write_raw_cpio_stream(&mut out_file, &hdr, &name_bytes, &mut in_file, size)?;
+                        skip_bytes(&mut in_file, data_pad)?;
+                    }
+                }
+            } else {
+                let mut take = (&in_file).take(prefix_len);
+                std::io::copy(&mut take, &mut out_file)?;
+            }
         }
-    } else {
-        std::io::copy(&mut buf_in, &mut out_file)?;
-    }
 
-    out_file.flush()?;
-    out_file.into_inner().map_err(|e| e.into_error())?.sync_all()?;
-    Ok(true)
+        // 2. Trailing gzip- or zstd-compressed initramfs cpio stream.
+        let stream_pos = in_file.stream_position()?;
+        let mut buf_in = BufReader::with_capacity(256 * 1024, in_file);
+        let head = std::io::BufRead::fill_buf(&mut buf_in)?;
+        let is_gzip = head.len() >= 2 && head[..2] == [0x1f, 0x8b];
+        let is_zstd = head.len() >= 4 && head[..4] == [0x28, 0xb5, 0x2f, 0xfd];
+        if is_gzip || is_zstd {
+            let inner_dec: Box<dyn Read> = if is_zstd {
+                Box::new(zstd::stream::read::Decoder::with_buffer(&mut buf_in)?)
+            } else {
+                Box::new(flate2::bufread::GzDecoder::new(&mut buf_in))
+            };
+            let mut dec = CappedReader {
+                inner: inner_dec,
+                remaining: MAX_TAILOR_DECOMPRESSED_BYTES,
+            };
+            let mut first_hdr = [0u8; 110];
+            let is_cpio = read_exact_or_eof(&mut dec, &mut first_hdr).unwrap_or(false)
+                && &first_hdr[..6] == b"070701";
+            if !is_cpio {
+                drop(dec);
+                let mut f = std::fs::File::open(src)?;
+                f.seek(SeekFrom::Start(stream_pos))?;
+                std::io::copy(&mut f, &mut out_file)?;
+            } else {
+                let want_bmap = keymap.map(|km| format!("{km}.bmap"));
+                let mut enc = zstd::stream::write::Encoder::new(&mut out_file, 3)?;
+                let mut pending_hdr = Some(first_hdr);
+                let mut ok = true;
+                let mut saw_trailer = false;
+                loop {
+                    let hdr = match pending_hdr.take() {
+                        Some(h) => h,
+                        None => {
+                            let mut h = [0u8; 110];
+                            if !read_exact_or_eof(&mut dec, &mut h).unwrap_or(false) {
+                                ok = false;
+                                break;
+                            }
+                            h
+                        }
+                    };
+                    if &hdr[..6] != b"070701" {
+                        ok = false;
+                        break;
+                    }
+                    let hex = |from: usize, to: usize| -> Option<usize> {
+                        let s = std::str::from_utf8(&hdr[from..to]).ok()?;
+                        usize::from_str_radix(s, 16).ok()
+                    };
+                    let (Some(size), Some(namesize)) = (hex(54, 62), hex(94, 102)) else {
+                        ok = false;
+                        break;
+                    };
+                    if namesize == 0 || namesize > 4096 {
+                        ok = false;
+                        break;
+                    }
+                    let name_pad = (4 - (110 + namesize) % 4) % 4;
+                    let data_pad = (4 - (size % 4)) % 4;
+                    let mut name_bytes = vec![0u8; namesize];
+                    if dec.read_exact(&mut name_bytes).is_err() || name_bytes.last() != Some(&0) {
+                        ok = false;
+                        break;
+                    }
+                    if skip_bytes(&mut dec, name_pad).is_err() {
+                        ok = false;
+                        break;
+                    }
+                    let name_str =
+                        std::str::from_utf8(&name_bytes[..namesize - 1]).unwrap_or("");
+                    let trimmed = name_str.strip_prefix("./").unwrap_or(name_str);
+
+                    if trimmed == "TRAILER!!!" {
+                        if size != 0 {
+                            ok = false;
+                            break;
+                        }
+                        if write_raw_cpio_stream(&mut enc, &hdr, &name_bytes, &mut dec, 0).is_err() {
+                            ok = false;
+                            break;
+                        }
+                        saw_trailer = true;
+                        break;
+                    }
+
+                    let skip_bmap = trimmed
+                        .strip_prefix("usr/share/recinit/kmaps/")
+                        .is_some_and(|f| {
+                            f.ends_with(".bmap")
+                                && want_bmap
+                                    .as_deref()
+                                    .is_some_and(|want| f != "us.bmap" && f != want)
+                        });
+                    if !skip_bmap {
+                        if write_raw_cpio_stream(&mut enc, &hdr, &name_bytes, &mut dec, size).is_err() {
+                            ok = false;
+                            break;
+                        }
+                    } else if skip_bytes(&mut dec, size).is_err() {
+                        ok = false;
+                        break;
+                    }
+                    if skip_bytes(&mut dec, data_pad).is_err() {
+                        ok = false;
+                        break;
+                    }
+                }
+                // Drain remaining decompressed bytes (only NUL padding allowed) so the
+                // stream checksum/footer is checked within the 512 MiB cap.
+                let mut whole = true;
+                if ok && saw_trailer {
+                    let mut tail = [0u8; 4096];
+                    loop {
+                        match dec.read(&mut tail) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                if tail[..n].iter().any(|b| *b != 0) {
+                                    whole = false;
+                                    break;
+                                }
+                            }
+                            Err(_) => {
+                                whole = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                drop(dec);
+                let trailing_ok = if ok && saw_trailer && whole {
+                    matches!(buf_in.read(&mut [0u8; 1]), Ok(0))
+                } else {
+                    false
+                };
+                if ok && saw_trailer && whole && trailing_ok {
+                    enc.finish()?;
+                } else {
+                    drop(enc);
+                    return Ok(false);
+                }
+            }
+        } else {
+            std::io::copy(&mut buf_in, &mut out_file)?;
+        }
+
+        out_file.flush()?;
+        out_file.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+        Ok(true)
+    })();
+
+    match write_res {
+        Ok(true) => {
+            if let Err(err) = commit_temp_vfat_safe(&tmp_path, dst) {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(err);
+            }
+            Ok(true)
+        }
+        Ok(false) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            Ok(false)
+        }
+        Err(err) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            Err(err)
+        }
+    }
 }
 
 fn write_raw_cpio_stream<W: std::io::Write, R: Read>(

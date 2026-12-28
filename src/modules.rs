@@ -124,6 +124,22 @@ fn module_name(path: &str) -> String {
     stem.replace('-', "_")
 }
 
+fn validate_module_rel_path(path: &str) -> Result<()> {
+    use std::path::Component;
+    if path.is_empty() || path.starts_with('/') {
+        bail!("unsafe module path '{path}' in modules.dep");
+    }
+    for comp in Path::new(path).components() {
+        match comp {
+            Component::Normal(_) | Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                bail!("unsafe module path '{path}' in modules.dep");
+            }
+        }
+    }
+    Ok(())
+}
+
 impl KernelModules {
     pub fn open(dir: &Path) -> Result<Self> {
         let release = dir
@@ -144,7 +160,13 @@ impl KernelModules {
             let Some((file, rest)) = line.split_once(':') else {
                 continue;
             };
-            let requires = rest.split_whitespace().map(str::to_string).collect();
+            let file = file.trim();
+            validate_module_rel_path(file)?;
+            let mut requires = Vec::new();
+            for dep in rest.split_whitespace() {
+                validate_module_rel_path(dep)?;
+                requires.push(dep.to_string());
+            }
             deps.insert(module_name(file), (file.to_string(), requires));
         }
         let builtin = read("modules.builtin")?
@@ -284,7 +306,7 @@ fn decompress_to(src: &Path, dst: &Path) -> Result<()> {
         other => bail!("unknown module compression {other:?} for {}", src.display()),
     }
     let output = Command::new("xz")
-        .args(["-dc"])
+        .args(["-dc", "--"])
         .arg(src)
         .output()
         .with_context(|| format!("running xz to decompress {}", src.display()))?;

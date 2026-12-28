@@ -401,7 +401,7 @@ fn compile_keymaps(
     for (name, file) in keymaps {
         let output = loadkeys
             .command()
-            .args(["-q", "-u", "-b"])
+            .args(["-q", "-u", "-b", "--"])
             .arg(file)
             .stdin(std::process::Stdio::null())
             .output()
@@ -506,7 +506,7 @@ fn check_installed_init(init: &Path) -> Result<()> {
         );
     }
     let output = std::process::Command::new("sh")
-        .arg("-n")
+        .args(["-n", "--"])
         .arg(init)
         .output()
         .context("running `sh -n` on the rendered /init")?;

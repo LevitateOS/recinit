@@ -203,7 +203,7 @@ fn check_init(init: &Path, test: bool) -> Result<()> {
         );
     }
     let output = Command::new("sh")
-        .arg("-n")
+        .args(["-n", "--"])
         .arg(init)
         .output()
         .context("running `sh -n` on the rendered /init")?;

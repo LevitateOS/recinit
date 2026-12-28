@@ -241,6 +241,8 @@ pub fn test_hook_findings(path: &std::path::Path) -> std::io::Result<Vec<String>
 #[cfg(feature = "inspect")]
 pub fn test_hook_findings_in(what: &str, mut source: impl std::io::BufRead) -> std::io::Result<Vec<String>> {
     use std::io::{self, Read};
+    const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
+    const MAX_ARCHIVE_ENTRIES: usize = 65_536;
     let invalid = |why: &str| {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -258,15 +260,31 @@ pub fn test_hook_findings_in(what: &str, mut source: impl std::io::BufRead) -> s
         crate::microcode::parse_prefix(&mut source)
             .map_err(|err| invalid(&format!("{err:#}")))?;
     }
-    let mut archive = crate::installed::open_compressed(source)
+    let mut archive = crate::installed::open_compressed(&mut source)
         .map_err(|err| invalid(&format!("{err:#}")))?;
     let tree = TEST_HOOKS_DIR.trim_start_matches('/');
     let label = BOOT_INJECTION_ISO_LABEL.as_bytes();
     let mut findings = Vec::new();
     let mut tree_found = false;
+    let mut entries: usize = 0;
+    let mut total_bytes: u64 = 0;
+    let mut account = |n: u64| -> io::Result<()> {
+        total_bytes = total_bytes
+            .checked_add(n)
+            .ok_or_else(|| invalid("archive exceeds 512 MiB limit"))?;
+        if total_bytes > MAX_ARCHIVE_BYTES {
+            return Err(invalid("archive exceeds 512 MiB limit"));
+        }
+        Ok(())
+    };
     loop {
+        entries += 1;
+        if entries > MAX_ARCHIVE_ENTRIES {
+            return Err(invalid("too many entries"));
+        }
         let mut header = [0u8; 110];
         archive.read_exact(&mut header)?;
+        account(110)?;
         if &header[..6] != b"070701" {
             return Err(invalid("bad header magic"));
         }
@@ -281,21 +299,45 @@ pub fn test_hook_findings_in(what: &str, mut source: impl std::io::BufRead) -> s
         if !(1..=4096).contains(&name_size) {
             return Err(invalid("bad name size"));
         }
+        let name_pad = (4 - (110 + name_size) % 4) % 4;
+        account(name_size + name_pad)?;
         let mut name = vec![0u8; name_size as usize];
         archive.read_exact(&mut name)?;
-        name.pop();
+        if name.pop() != Some(0) {
+            return Err(invalid("member name missing trailing NUL"));
+        }
         let mut padding = [0u8; 3];
-        archive.read_exact(&mut padding[..((4 - (110 + name_size) % 4) % 4) as usize])?;
+        archive.read_exact(&mut padding[..name_pad as usize])?;
         if name == b"TRAILER!!!" {
+            if size != 0 {
+                return Err(invalid("TRAILER!!! has non-zero size"));
+            }
+            let mut tail = [0u8; 4096];
+            loop {
+                let n = archive.read(&mut tail)?;
+                if n == 0 {
+                    break;
+                }
+                account(n as u64)?;
+                if tail[..n].iter().any(|b| *b != 0) {
+                    return Err(invalid("trailing bytes after TRAILER!!!"));
+                }
+            }
+            drop(archive);
+            if source.read(&mut [0u8; 1])? != 0 {
+                return Err(invalid("trailing bytes after compressed stream"));
+            }
             return Ok(findings);
         }
+        let data_pad = (4 - size % 4) % 4;
+        account(size.checked_add(data_pad).ok_or_else(|| invalid("archive exceeds 512 MiB limit"))?)?;
         let name = String::from_utf8_lossy(&name).trim_start_matches("./").to_string();
         let mut data = Vec::new();
         (&mut archive).take(size).read_to_end(&mut data)?;
         if data.len() as u64 != size {
             return Err(invalid("truncated member"));
         }
-        archive.read_exact(&mut padding[..((4 - size % 4) % 4) as usize])?;
+        archive.read_exact(&mut padding[..data_pad as usize])?;
         if name == tree || name.starts_with(&format!("{tree}/")) {
             if !tree_found {
                 findings.push(format!("/{tree}: the test tree (test hooks copied into the live root)"));
