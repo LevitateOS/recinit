@@ -93,12 +93,14 @@ enum Commands {
 }
 
 /// Read and check `--microcode`, or say on stderr that the image carries no
-/// early microcode.
-fn load_microcode(path: Option<PathBuf>) -> Result<Option<Vec<u8>>> {
+/// early microcode (unless `--quiet` is set).
+fn load_microcode(path: Option<PathBuf>, quiet: bool) -> Result<Option<Vec<u8>>> {
     match path {
         Some(path) => Ok(Some(recinit::microcode::read_archive(&path)?)),
         None => {
-            eprintln!("no --microcode: the image carries no early CPU microcode");
+            if !quiet {
+                eprintln!("no --microcode: the image carries no early CPU microcode");
+            }
             Ok(None)
         }
     }
@@ -125,7 +127,7 @@ fn main() -> Result<()> {
                 iso_label,
                 boot_banner,
                 test_hooks,
-                microcode: load_microcode(microcode)?,
+                microcode: load_microcode(microcode, cli.quiet)?,
             },
             verbose,
         ),
@@ -143,7 +145,7 @@ fn main() -> Result<()> {
                 modules_dir,
                 output,
                 gzip_level,
-                microcode: load_microcode(microcode)?,
+                microcode: load_microcode(microcode, cli.quiet)?,
             },
             verbose,
         ),

@@ -65,6 +65,11 @@ pub(crate) fn build_archive(
     archive
         .persist(output)
         .with_context(|| format!("writing {}", output.display()))?;
+    if let Err(err) = File::open(dir).and_then(|d| d.sync_all()) {
+        if err.raw_os_error() != Some(22 /* EINVAL */) {
+            return Err(err).with_context(|| format!("syncing directory {}", dir.display()));
+        }
+    }
     Ok(())
 }
 
